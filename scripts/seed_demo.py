@@ -2,14 +2,15 @@
 
     python -m scripts.seed_demo
 
-Safe to re-run: the demo users are upserted; zones and work orders are added only if the
-demo site has no zones yet.
+Safe to re-run: the demo users (and the technicians' locations) are upserted; zones and work
+orders are added only if the demo site has no zones yet.
 """
 
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 
+from geoalchemy2 import WKTElement
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,8 +33,15 @@ SITE = "GZT-01"
 USERS = [
     ("admin-1", "admin-1@example.com", "Demo Admin", RoleType.ADMIN),
     ("op-1", "op-1@example.com", "Demo Operatör", RoleType.OPERATOR),
-    ("tech-1", "tech-1@example.com", "Demo Teknisyen", RoleType.TECHNICIAN),
+    ("tech-1", "tech-1@example.com", "Demo Teknisyen 1", RoleType.TECHNICIAN),
+    ("tech-2", "tech-2@example.com", "Demo Teknisyen 2", RoleType.TECHNICIAN),
 ]
+
+# Last known technician positions (lon, lat): tech-1 by the northern parcel, tech-2 at the pump station.
+TECHNICIAN_LOCATIONS = {
+    "tech-1": (37.3640, 37.0782),
+    "tech-2": (37.3935, 37.0590),
+}
 
 
 def _box(west: float, south: float, east: float, north: float) -> dict:
@@ -102,6 +110,9 @@ async def seed(session: AsyncSession) -> dict[str, int]:
             user = UserRole(firebase_uid=uid)
             session.add(user)
         user.email, user.full_name, user.role = email, full_name, role
+        if uid in TECHNICIAN_LOCATIONS:
+            user.location = WKTElement(point_wkt(*TECHNICIAN_LOCATIONS[uid]), srid=4326)
+            user.location_updated_at = datetime.now(UTC)
     await session.flush()
 
     if await session.scalar(select(func.count()).select_from(Zone).where(Zone.external_site_id == SITE)):

@@ -3,11 +3,11 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, status
-from sqlalchemy import func, not_, or_, select
+from sqlalchemy import Float, Numeric, func, not_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import AnyRole, OperatorOrAdmin, Principal, ensure_site_access, forbidden, owned_site_ids
+from app.api.deps import AdminOnly, AnyRole, OperatorOrAdmin, Principal, ensure_site_access, forbidden, owned_site_ids
 from app.core import triage
 from app.db.session import SessionDep
 from app.models import (
@@ -20,6 +20,7 @@ from app.models import (
     WorkOrderEventType,
     WorkOrderStatus,
 )
+from app.schemas.user import TechnicianRecommendation
 from app.schemas.work_order import WorkOrderCreate, WorkOrderEventRead, WorkOrderRead, WorkOrderUpdate
 from app.services import work_orders as service
 
@@ -137,6 +138,34 @@ async def list_work_order_events(
     await _get_visible(session, principal, work_order_id)
     stmt = select(WorkOrderEvent).where(WorkOrderEvent.work_order_id == work_order_id).order_by(WorkOrderEvent.id)
     return [WorkOrderEventRead.model_validate(event) for event in await session.scalars(stmt)]
+
+
+@router.get("/{work_order_id}/recommended-technicians", response_model=list[TechnicianRecommendation])
+async def recommend_technicians(
+    work_order_id: uuid.UUID,
+    session: SessionDep,
+    principal: AdminOnly,
+    limit: Annotated[int, Query(ge=1, le=50)] = 10,
+) -> list[TechnicianRecommendation]:
+    """Technicians nearest to the work order, by geodesic distance (ST_Distance on geography, metres)
+    from their last reported location. Technicians who never reported one are left out."""
+    if await session.get(WorkOrder, work_order_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Work order not found")
+    target = select(WorkOrder.location).where(WorkOrder.id == work_order_id).scalar_subquery()
+    distance = func.ST_Distance(UserRole.location, target)
+    stmt = (
+        select(
+            UserRole.firebase_uid,
+            UserRole.email,
+            UserRole.full_name,
+            UserRole.location_updated_at,
+            func.round(distance.cast(Numeric), 1).cast(Float).label("distance_m"),
+        )
+        .where(UserRole.role == RoleType.TECHNICIAN, UserRole.location.is_not(None))
+        .order_by(distance, UserRole.firebase_uid)
+        .limit(limit)
+    )
+    return [TechnicianRecommendation.model_validate(row) for row in (await session.execute(stmt)).all()]
 
 
 @router.patch("/{work_order_id}", response_model=WorkOrderRead)

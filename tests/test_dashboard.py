@@ -47,3 +47,18 @@ async def test_sla_breach_comes_from_the_server_and_is_shown(client):
     assert 'id="stat-breached"' in html
     assert "SLA İHLALİ" in html
     assert "return order.is_sla_breached || " in html  # breached orders always count as critical SLA
+
+
+async def test_assign_list_shows_distances_from_the_recommendation_endpoint(client):
+    html = (await client.get("/")).text
+    assert "/recommended-technicians`" in html
+    assert "${t.firebase_uid} (${formatDistance(t.distance_m)})" in html  # e.g. "tech-1 (340 m)"
+    assert "(konum yok)" in html  # technicians without a location stay assignable
+    assert '<option value="tech-2">tech-2</option>' in html
+
+
+async def test_cards_open_the_work_order_history(client):
+    html = (await client.get("/")).text
+    assert 'data-action="history"' in html
+    assert 'id="history" ' in html and 'role="dialog"' in html
+    assert "/events`" in html

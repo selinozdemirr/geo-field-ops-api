@@ -8,7 +8,7 @@ pytestmark = pytest.mark.anyio
 
 async def test_seed_demo_loads_once_and_follows_access_rules(api, db_sessions):
     async with db_sessions() as session:
-        assert await seed(session) == {"users": 3, "zones": 2, "work_orders": len(WORK_ORDERS)}
+        assert await seed(session) == {"users": 4, "zones": 2, "work_orders": len(WORK_ORDERS)}
     async with db_sessions() as session:
         assert (await seed(session))["work_orders"] == 0  # re-run adds nothing
 

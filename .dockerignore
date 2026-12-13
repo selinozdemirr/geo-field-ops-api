@@ -1,0 +1,23 @@
+.git
+.github
+.venv
+venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.DS_Store
+.vscode
+.idea
+
+# Secrets never go into the image: mount them at runtime.
+.env
+.env.*
+secrets
+*service-account*.json
+*firebase-adminsdk*.json
+
+tests
+docker
+docker-compose.yml
+Dockerfile
+README.md

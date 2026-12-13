@@ -2,7 +2,7 @@
 
 Sahadaki arıza, bakım ve iş emirlerini coğrafi olarak yöneten bir backend servisi. Saha cihazlarından gelen telemetriyi iş emirlerine dönüştürür, bu iş emirlerini doğru bölgeye ve doğru ekibe yönlendirir ve SLA süreleriyle takip eder.
 
-**Teknolojiler:** FastAPI · async SQLAlchemy 2 · PostgreSQL + PostGIS · Alembic · Firebase Authentication · pytest
+**Teknolojiler:** FastAPI · async SQLAlchemy 2 · PostgreSQL + PostGIS · Alembic · Firebase Authentication · pytest · Docker · GitHub Actions
 
 ---
 
@@ -45,7 +45,7 @@ flowchart LR
     end
 
     subgraph DB["PostgreSQL + PostGIS"]
-        UR[(user_roles<br/>PK: firebase_uid)]
+        UR[(user_roles<br/>PK: firebase_uid<br/>son konum: geography POINT)]
         Z[(zones<br/>geometry 4326 · GiST)]
         WO[(work_orders<br/>geography POINT · GiST<br/>partial unique index)]
         TL[(telemetry_logs<br/>geography POINT)]
@@ -59,6 +59,7 @@ flowchart LR
     SVC -- ST_Covers --> Z
     SVC -- "INSERT … ON CONFLICT" --> WO
     R -- ST_DWithin --> WO
+    R -- "ST_Distance (teknisyen konumu)" --> UR
     R --> TL
 ```
 
@@ -177,7 +178,8 @@ Bir operatörün **sahaları**, `owner_uid` değeri kendisi olan bir bölgesinin
 | Bölge oluşturma / görme | Kendi sahaları | – | Tümü; bir operatör adına da oluşturabilir |
 | İş emri açma | Kendi sahaları | – | Tümü |
 | İş emri görme | Kendi sahaları | Kendisine atananlar + yakınlık sorgusunda atanmamış OPEN işler | Tümü |
-| Teknisyen atama | – | – | ✓ |
+| Teknisyen atama ve en yakın teknisyen önerisi | – | – | ✓ |
+| Kendi konumunu bildirme | – | ✓ | ✓ (test için) |
 | Durum geçişi | RESOLVED → VERIFIED | Kendi işinde ASSIGNED → IN_PROGRESS → RESOLVED | Tüm geçerli geçişler |
 | Telemetri ve arıza bildirimi | Kendi sahaları | – | Tümü |
 | Cihaz anahtarı üretme / iptal | Kendi sahaları | – | Tümü |
@@ -187,6 +189,24 @@ Bir operatörün **sahaları**, `owner_uid` değeri kendisi olan bir bölgesinin
 - Kimliği doğrulanmış ama rolü olmayan kullanıcılar `403` alır.
 - Başka bir operatörün sahasına ait kayıtlara erişim denemeleri de `403` döner.
 - Cihaz anahtarı bir rol değildir: yalnızca `/incidents/ingest`'te ve yalnızca kendi saha ve cihazı için geçerlidir.
+
+### En yakın teknisyen önerisi (`ST_Distance`)
+
+Teknisyenler sahadaki konumlarını `PUT /api/v1/users/me/location` ile bildirir. Son konum, `user_roles` tablosunda `geography(POINT, 4326)` olarak bildirildiği zamanla (`location_updated_at`) birlikte tutulur.
+
+`GET /api/v1/work-orders/{id}/recommended-technicians`, konumu bilinen teknisyenleri iş emrine olan uzaklıklarına göre sıralar:
+
+```sql
+SELECT firebase_uid, email, ST_Distance(user_roles.location, <iş emri konumu>) AS distance_m
+FROM user_roles
+WHERE role = 'technician' AND location IS NOT NULL
+ORDER BY distance_m
+```
+
+- İki taraf da `geography` olduğu için `ST_Distance` sonucu doğrudan **metre** cinsindendir ve elipsoid üzerinde hesaplanır.
+- Hiç konum bildirmemiş teknisyenler listede yer almaz. Yanıttaki `location_updated_at` alanı konumun ne kadar güncel olduğunu gösterir.
+- Teknisyen atamayı yalnızca admin yaptığı için öneriyi de yalnızca admin görür. Teknisyenlerin konumu böylece başka rollere açılmaz.
+- Kontrol panelindeki atama listesi bu endpoint'i kullanır: teknisyenler en yakından başlayarak mesafeleriyle (`tech-1 (340 m)`) listelenir; konumu bilinmeyenler `(konum yok)` notuyla sonda yer alır.
 
 ### Cihaz kimlik doğrulaması
 
@@ -209,7 +229,7 @@ Her iş emri değişikliği, aynı transaction içinde `work_order_events` tablo
 | `ASSIGNED` | Teknisyen atandığında ya da değiştirildiğinde | `assigned_tech_uid` |
 | `STATUS_CHANGED` | Her durum geçişinde | `from_status`, `to_status` |
 
-Her kayıtta işlemi yapan `actor_uid` (kullanıcı UID'si ya da `device:<önek>`) ve zaman damgası bulunur. Geçmiş `GET /api/v1/work-orders/{id}/events` ile, iş emrini görebilen herkes tarafından okunur.
+Her kayıtta işlemi yapan `actor_uid` (kullanıcı UID'si ya da `device:<önek>`) ve zaman damgası bulunur. Geçmiş `GET /api/v1/work-orders/{id}/events` ile, iş emrini görebilen herkes tarafından okunur. Kontrol panelinde her kartın "Geçmiş" butonu bu akışı bir pencerede zaman sırasıyla gösterir.
 
 ### SLA ihlali
 
@@ -227,7 +247,7 @@ Her kayıtta işlemi yapan `actor_uid` (kullanıcı UID'si ya da `device:<önek>
 
 | Tablo | Temel alanlar |
 |---|---|
-| `user_roles` | `firebase_uid` (PK), `email` (unique), `full_name`, `role` (operator · technician · admin) |
+| `user_roles` | `firebase_uid` (PK), `email` (unique), `full_name`, `role` (operator · technician · admin), `location` (geography POINT, son bilinen konum), `location_updated_at` |
 | `zones` | `id`, `external_site_id`, `owner_uid`, `name`, `geometry`, `metadata_json` (JSONB) |
 | `work_orders` | `id`, `external_site_id`, `zone_id` (FK), `hardware_node_id`, `reported_by_uid`, `assigned_tech_uid` (FK), `incident_type`, `severity`, `status`, `location`, `priority_score`, `sla_deadline`, `created_at`, `resolved_at` |
 | `telemetry_logs` | `id`, `external_site_id`, `hardware_node_id`, `event_type`, `moisture`, `battery_volts`, `rssi`, `valve_open`, `location`, `recorded_at` |
@@ -269,7 +289,7 @@ docker compose up -d db              # postgis/postgis:16-3.4; test veritabanın
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt    # çalışma zamanı + test bağımlılıkları (yalnızca çalışma zamanı: requirements.txt)
 
 alembic upgrade head                 # PostGIS eklentisi, tablolar, indeksler
 uvicorn app.main:app --reload
@@ -297,7 +317,14 @@ curl -X PUT localhost:8000/api/v1/users/op-1 -H 'X-Dev-User-Uid: <firebase-uid>'
 
 ### Demo verisi
 
-Gaziantep'te iki bölge (`GZT-01` sahası), `admin-1`, `op-1` ve `tech-1` kullanıcıları ve farklı öncelik ve durumlarda altı iş emri yükler. Script tekrar çalıştırılabilir; demo sahası zaten varsa yeni kayıt eklemez.
+Gaziantep'te şunları yükler:
+
+- İki bölge (`GZT-01` sahası): Kuzey Sulama Parseli ve Güney Pompa Bölgesi
+- `admin-1`, `op-1`, `tech-1` ve `tech-2` kullanıcıları
+- Teknisyen konumları: `tech-1` kuzey parselin yanında, `tech-2` pompa bölgesinde. Böylece her bölgedeki iş için farklı bir teknisyen en yakın çıkar.
+- Farklı öncelik ve durumlarda altı iş emri ve bu durumlara giden değişiklik geçmişi
+
+Script tekrar çalıştırılabilir: kullanıcılar ve teknisyen konumları güncellenir; demo sahası zaten varsa yeni bölge ya da iş emri eklenmez.
 
 ```bash
 python -m scripts.seed_demo
@@ -305,12 +332,26 @@ python -m scripts.seed_demo
 
 Ardından http://localhost:8000/ adresindeki kontrol panelinde kullanıcı seçiciyle roller arasında geçiş yapabilirsiniz.
 
+### Docker imajı
+
+`Dockerfile`, `python:3.11-slim` üzerinde yalnızca çalışma zamanı bağımlılıklarını içeren, root olmayan bir kullanıcıyla çalışan bir üretim imajı üretir. İmaj güvenli tarafta başlar: `ENV=production` varsayılandır; geliştirme kimliği ve kontrol paneli kapalıdır ve Firebase servis hesabı dosyası verilmezse uygulama başlamaz. İmajın `HEALTHCHECK`'i `/health`'i kullanır, yani veritabanına ulaşamayan konteyner sağlıksız görünür.
+
+```bash
+docker build -t geo-field-ops-api .
+docker run --rm -e DATABASE_URL=... geo-field-ops-api alembic upgrade head      # migration ayrı bir adım
+docker run -d -p 8000:8000 -e DATABASE_URL=... \
+  -e FIREBASE_CREDENTIALS_PATH=/run/secrets/firebase.json \
+  -v /güvenli/yol/servis-hesabi.json:/run/secrets/firebase.json:ro geo-field-ops-api
+```
+
+Yerelde veritabanı ve API'yi birlikte çalıştırmak için `docker compose up --build api` yeterlidir. Compose'daki `api` servisi aynı imajı `ENV=development` ile çalıştırır, önce migration'ları uygular ve kontrol panelini http://localhost:8000/ adresinde açar.
+
 ### Testler
 
 ```bash
-pytest                               # 37 birim testi; veritabanı gerektirmez
+pytest                               # 39 birim testi; veritabanı gerektirmez
 
-# Tüm paket (69 test), gerçek PostGIS üzerinde:
+# Tüm paket (75 test), gerçek PostGIS üzerinde:
 TEST_DATABASE_URL=postgresql+asyncpg://<kullanıcı>@localhost:5432/geo_field_ops_test pytest
 ```
 
@@ -323,8 +364,16 @@ TEST_DATABASE_URL=postgresql+asyncpg://<kullanıcı>@localhost:5432/geo_field_op
   - Cihaz anahtarlarının hash'lenerek saklanması, saha ve cihaz kapsamı, iptal
   - Değişiklik geçmişi, SLA ihlali filtresi ve `0003` migration'ının geçmiş verisini doldurması
   - Firebase kimliğinden rolün çözülmesi (doğrulama mock'lanarak)
+  - Teknisyen konumu bildirme ve `ST_Distance` ile metre bazlı sıralama (mesafeler haversine hesabıyla karşılaştırılır)
 - Birim testleri Firebase token doğrulamasını (`verify_id_token` mock'lanarak: geçerli, süresi dolmuş, geçersiz, anahtar sunucusuna ulaşılamıyor) ve `/health`'in `503` senaryolarını kapsar.
 - Her test şemayı migration'larla sıfırdan kurar (`downgrade base` → `upgrade head`). `TEST_DATABASE_URL`'ye yalnızca silinebilir bir test veritabanı verin.
+
+### Sürekli entegrasyon (GitHub Actions)
+
+`.github/workflows/ci.yml` her push ve pull request'te iki iş çalıştırır:
+
+1. **Migration'lar ve testler:** `postgis/postgis:16-3.4` servis konteynerini başlatır, test veritabanını oluşturur, `alembic upgrade head` ve `alembic check` çalıştırır, ardından tüm `pytest` paketini entegrasyon testleriyle birlikte çalıştırır.
+2. **Docker imajı:** İmajı derler, migration'ları imajın içinden uygular, konteyneri başlatır ve `/health`'in `200` döndüğünü doğrular.
 
 ## 6. Örnek istekler
 
@@ -404,6 +453,21 @@ curl "localhost:8000/api/v1/work-orders?near_lon=29.0&near_lat=41.0&radius_m=500
 
 Yanıt, teknisyene atanmış işlerle 500 m içindeki atanmamış OPEN işleri içerir ve öncelik sırasıyla döner.
 
+**Teknisyen konumunu bildirir, admin en yakın teknisyenleri görür (`ST_Distance`):**
+
+```bash
+curl -X PUT localhost:8000/api/v1/users/me/location -H 'X-Dev-User-Uid: tech-1' \
+  -H 'Content-Type: application/json' -d '{"latitude": 41.003, "longitude": 29.0}'
+curl localhost:8000/api/v1/work-orders/<id>/recommended-technicians -H 'X-Dev-User-Uid: admin-1'
+```
+
+```json
+[
+  {"firebase_uid": "tech-1", "email": "tech-1@example.com", "full_name": null, "distance_m": 333.2, "location_updated_at": "…"},
+  {"firebase_uid": "tech-2", "email": "tech-2@example.com", "full_name": null, "distance_m": 1682.7, "location_updated_at": "…"}
+]
+```
+
 **SLA'sı aşılmış açık işler ve bir iş emrinin geçmişi:**
 
 ```bash
@@ -433,9 +497,14 @@ app/
   services/work_orders.py  Bölge çözümleme, tekrarlara karşı güvenli iş emri açma, değişiklik geçmişi
   models/  schemas/        SQLAlchemy modelleri, Pydantic v2 şemaları (GeoJSON)
   db/session.py            Async engine ve session dependency
-migrations/                Alembic (async); 0001 şema, 0002 tekrar önleme indeksi, 0003 cihaz anahtarları ve geçmiş
+migrations/                Alembic (async); 0001 şema, 0002 tekrar önleme indeksi, 0003 cihaz anahtarları ve geçmiş,
+                           0004 kullanıcı konumu
 scripts/seed_demo.py       Demo verisi (Gaziantep)
 tests/                     Birim testleri; tests/integration → PostGIS gerektirir
+Dockerfile                 Üretim imajı (yalnızca çalışma zamanı bağımlılıkları, root olmayan kullanıcı)
+docker-compose.yml         PostGIS (db) ve isteğe bağlı API (api) servisleri
+.github/workflows/ci.yml   PostGIS servisiyle migration + test; imaj derleme ve /health kontrolü
+requirements.txt           Çalışma zamanı bağımlılıkları; requirements-dev.txt testleri ekler
 ```
 
 **Migration iş akışı:**

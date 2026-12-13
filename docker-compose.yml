@@ -12,10 +12,26 @@ services:
       # Mount a single file: mounting the whole folder would hide the image's own PostGIS init script.
       - ./docker/create-test-db.sql:/docker-entrypoint-initdb.d/00-create-test-db.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U geo -d geo_field_ops"]
+      # Over TCP: during first-start initialisation the server listens only on its socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U geo -d geo_field_ops"]
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # Optional: docker compose up --build api  (runs the API in the image, with dev auth and the dashboard).
+  api:
+    build: .
+    environment:
+      ENV: development
+      DATABASE_URL: postgresql+asyncpg://geo:geo@db:5432/geo_field_ops
+      CORS_ORIGINS: http://localhost:8000
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    # Local convenience: migrate, then serve. In production, run the migration as its own release step.
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]
 
 volumes:
   pgdata:
