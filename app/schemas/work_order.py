@@ -5,6 +5,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.work_order import IncidentType, Severity, WorkOrderStatus
+from app.models.work_order_event import WorkOrderEventType
 from app.schemas.geo import PointGeometry, parse_geojson
 
 
@@ -40,5 +41,19 @@ class WorkOrderRead(BaseModel):
     sla_deadline: datetime
     created_at: datetime
     resolved_at: datetime | None
+    # True while the work order is open and its SLA deadline has passed.
+    is_sla_breached: bool
 
     _parse_location = field_validator("location", mode="before")(parse_geojson)
+
+
+class WorkOrderEventRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    event_type: WorkOrderEventType
+    actor_uid: str
+    from_status: WorkOrderStatus | None
+    to_status: WorkOrderStatus | None
+    assigned_tech_uid: str | None
+    created_at: datetime

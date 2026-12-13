@@ -1,17 +1,23 @@
+import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from sqlalchemy import text
 
 from app.api.v1 import api_router
 from app.core.config import settings
 from app.core.security import init_firebase
-from app.db.session import engine
+from app.db.session import SessionDep, engine
 
 DASHBOARD = Path(__file__).parent / "web" / "index.html"
+HEALTH_DB_TIMEOUT_S = 3
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -36,9 +42,21 @@ app.add_middleware(
 )
 
 
-@app.get("/health", tags=["health"])
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+@app.get(
+    "/health",
+    tags=["health"],
+    responses={503: {"description": "The database is unreachable", "content": {"application/json": {}}}},
+)
+async def health(session: SessionDep, response: Response) -> dict[str, str]:
+    """Liveness and readiness: the service is healthy only if the database answers `SELECT 1`."""
+    try:
+        async with asyncio.timeout(HEALTH_DB_TIMEOUT_S):
+            await session.execute(text("SELECT 1"))
+    except Exception:  # any failure (refused, timed out, auth) means not ready
+        logger.exception("Health check: database unreachable")
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return {"status": "unavailable", "database": "unreachable"}
+    return {"status": "ok", "database": "ok"}
 
 
 @app.get("/", include_in_schema=False)

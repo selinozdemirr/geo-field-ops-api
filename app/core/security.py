@@ -1,11 +1,13 @@
-"""Firebase ID token authentication.
+"""Firebase ID token authentication for users, and API keys for field devices.
 
 When no Firebase credentials file is configured and ENV is not ``production``,
 requests may authenticate with an ``X-Dev-User-Uid`` header instead. This dev
 mode is never available in production: there, missing credentials fail startup.
 """
 
+import hashlib
 import logging
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
@@ -21,7 +23,7 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-_bearer = HTTPBearer(auto_error=False)
+bearer_scheme = HTTPBearer(auto_error=False)
 _firebase_app: firebase_admin.App | None = None
 
 
@@ -60,7 +62,7 @@ def _unauthorized(detail: str = "Not authenticated") -> HTTPException:
 
 
 async def get_current_user(
-    token: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    token: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     x_dev_user_uid: Annotated[str | None, Header()] = None,
 ) -> AuthUser:
     if _firebase_app is not None:
@@ -81,3 +83,17 @@ async def get_current_user(
 
 
 CurrentUser = Annotated[AuthUser, Depends(get_current_user)]
+
+
+DEVICE_KEY_SCHEME = "dk"
+
+
+def hash_device_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode()).hexdigest()
+
+
+def generate_device_key() -> tuple[str, str, str]:
+    """Return (raw key, public prefix, SHA-256 hash). The raw key is shown once and never stored."""
+    prefix = f"{DEVICE_KEY_SCHEME}_{secrets.token_hex(4)}"
+    raw_key = f"{prefix}_{secrets.token_urlsafe(32)}"
+    return raw_key, prefix, hash_device_key(raw_key)

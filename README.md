@@ -13,12 +13,13 @@ Geniş bir alana yayılmış saha altyapısında (boru hatları, vanalar, sensö
 - Saha cihazlarının gönderdiği telemetri
 - Operatörlerin elle açtığı kayıtlar
 
-Bu arızaların yönetiminde dört temel sorun var:
+Bu arızaların yönetiminde beş temel sorun var:
 
 1. **Konumdan sorumluluğa geçiş:** Bir arıza koordinatının hangi bölgeye ve hangi sahibe ait olduğu belirlenmeli.
 2. **Tekrarlayan sinyaller:** Aynı arızayı bildiren cihaz dakikada bir sinyal gönderebilir; ağ hataları nedeniyle istekler yeniden denenebilir. Bunların her biri yeni bir iş emri açmamalı.
 3. **Önceliklendirme:** Açık vanalı bir boru patlaması ile düşük pil uyarısı aynı aciliyette değildir. Her iş emri bir öncelik puanı ve SLA süresi taşımalı.
-4. **Yetki sınırları:** Operatör yalnızca kendi sahalarını görmeli. Teknisyen yalnızca kendi işini ve yakınındaki boş işleri görmeli. Durum geçişlerini yalnızca yetkili rol yapabilmeli.
+4. **Yetki sınırları:** Operatör yalnızca kendi sahalarını görmeli. Teknisyen yalnızca kendi işini ve yakınındaki boş işleri görmeli. Durum geçişlerini yalnızca yetkili rol yapabilmeli. Saha cihazı ise bir kullanıcı hesabı olmadan, yalnızca kendi adına bildirim yapabilmeli.
+5. **İzlenebilirlik:** Bir iş emrini kimin, ne zaman atadığı, ilerlettiği ve kapattığı sonradan görülebilmeli; SLA'sı aşılan işler anında fark edilmeli.
 
 ## 2. Mimari
 
@@ -31,13 +32,16 @@ flowchart LR
         A[Admin]
     end
 
-    D & O & T & A -- "Bearer Firebase ID token" --> AUTH
+    O & T & A -- "Bearer Firebase ID token" --> AUTH
+    D -- "X-Device-Key" --> DEV
 
     subgraph API["FastAPI (/api/v1)"]
         AUTH["security.py<br/>token → UID"] --> RBAC["deps.py<br/>UID → rol + saha erişimi"]
-        RBAC --> R["Router'lar<br/>zones · work-orders · incidents · logs · users"]
+        DEV["deps.py<br/>anahtar hash'i → saha + cihaz"]
+        RBAC --> R["Router'lar<br/>zones · work-orders · incidents · logs · devices · users"]
+        DEV --> R
         R --> TRI["triage.py<br/>önem · öncelik · SLA · durum geçişleri"]
-        R --> SVC["services/work_orders.py<br/>bölge çözümleme · tekrarlara karşı güvenli açma"]
+        R --> SVC["services/work_orders.py<br/>bölge çözümleme · tekrarlara karşı güvenli açma · geçmiş"]
     end
 
     subgraph DB["PostgreSQL + PostGIS"]
@@ -45,9 +49,13 @@ flowchart LR
         Z[(zones<br/>geometry 4326 · GiST)]
         WO[(work_orders<br/>geography POINT · GiST<br/>partial unique index)]
         TL[(telemetry_logs<br/>geography POINT)]
+        DK[(device_keys<br/>SHA-256 hash)]
+        EV[(work_order_events<br/>yalnızca ekleme)]
     end
 
     RBAC --> UR
+    DEV --> DK
+    SVC --> EV
     SVC -- ST_Covers --> Z
     SVC -- "INSERT … ON CONFLICT" --> WO
     R -- ST_DWithin --> WO
@@ -58,12 +66,13 @@ Mimarinin üç temel taşı var.
 
 ### Firebase UID ortak anahtar
 
-- Kimliğin kaynağı Firebase Authentication'dır. Servis parola ya da oturum saklamaz; her istekte ID token'ı doğrular ve token'dan UID'yi çıkarır.
+- Kullanıcı kimliğinin kaynağı Firebase Authentication'dır. Servis parola ya da oturum saklamaz; her istekte ID token'ı doğrular ve token'dan UID'yi çıkarır. Saha cihazları ise ayrı bir API anahtarıyla doğrulanır (bkz. [Cihaz kimlik doğrulaması](#cihaz-kimlik-doğrulaması)).
 - Bu UID, veritabanında kişileri temsil eden tüm alanların ortak anahtarıdır:
   - `user_roles.firebase_uid` (PK)
   - `zones.owner_uid`
-  - `work_orders.reported_by_uid`
+  - `work_orders.reported_by_uid` (cihazın açtığı işlerde `device:<anahtar öneki>`)
   - `work_orders.assigned_tech_uid` (FK)
+  - `work_order_events.actor_uid` (aynı kural)
 - Yetkilendirme kararları bu anahtarla tek sorguda verilir; harici bir kullanıcı servisine gerek kalmaz.
 - Yerel geliştirmede Firebase kimlik dosyası yoksa UID, `X-Dev-User-Uid` header'ından alınır. `ENV=production` iken bu yol kapalıdır ve kimlik dosyası yoksa uygulama başlamaz.
 
@@ -171,10 +180,48 @@ Bir operatörün **sahaları**, `owner_uid` değeri kendisi olan bir bölgesinin
 | Teknisyen atama | – | – | ✓ |
 | Durum geçişi | RESOLVED → VERIFIED | Kendi işinde ASSIGNED → IN_PROGRESS → RESOLVED | Tüm geçerli geçişler |
 | Telemetri ve arıza bildirimi | Kendi sahaları | – | Tümü |
+| Cihaz anahtarı üretme / iptal | Kendi sahaları | – | Tümü |
+| İş emri geçmişi | Görebildiği iş emirleri | Görebildiği iş emirleri | Tümü |
 | Kullanıcı rolleri | – | – | ✓ (kendi admin rolünü kaldıramaz) |
 
 - Kimliği doğrulanmış ama rolü olmayan kullanıcılar `403` alır.
 - Başka bir operatörün sahasına ait kayıtlara erişim denemeleri de `403` döner.
+- Cihaz anahtarı bir rol değildir: yalnızca `/incidents/ingest`'te ve yalnızca kendi saha ve cihazı için geçerlidir.
+
+### Cihaz kimlik doğrulaması
+
+Saha cihazları kullanıcı hesabı yerine kendilerine verilen bir API anahtarıyla bildirim yapar.
+
+- **Anahtar üretme:** Admin ya da sahanın sahibi operatör, `POST /api/v1/devices/keys` ile bir saha ve cihaz (`external_site_id` + `hardware_node_id`) için anahtar üretir. Ham anahtar (`dk_<önek>_<gizli kısım>`) **yalnızca bu yanıtta** döner.
+- **Saklama:** Veritabanında yalnızca anahtarın SHA-256 hash'i ve listelerde anahtarı ayırt etmeye yarayan herkese açık öneki (`dk_0e1c680f`) tutulur. Ham anahtar kaybolursa yenisi üretilir.
+- **Kullanım:** Cihaz `POST /api/v1/incidents/ingest` isteğine `X-Device-Key` header'ını ekler. Anahtar yalnızca tanımlandığı saha ve cihaz için geçerlidir; başka bir saha ya da cihaz adına gönderilen bildirim `403` alır. Geçersiz ya da iptal edilmiş anahtar `401` alır.
+- **İptal:** `DELETE /api/v1/devices/keys/{id}` anahtarı pasifleştirir (`is_active = false`). Kayıt izlenebilirlik için silinmez.
+- **İz:** Cihazın açtığı iş emirlerinde `reported_by_uid` değeri `device:<önek>` olur; hangi anahtarla açıldığı görülür.
+- Operatör ve admin, elle bildirim ve test için kullanıcı kimliğiyle de ingest yapabilir. Teknisyen ingest yapamaz.
+
+### Değişiklik geçmişi
+
+Her iş emri değişikliği, aynı transaction içinde `work_order_events` tablosuna yazılır. Değişiklik reddedilirse (`403`, `409`) olay da yazılmaz.
+
+| Olay | Ne zaman | Kaydedilen |
+|---|---|---|
+| `CREATED` | İş emri açıldığında (elle ya da ingest ile) | `to_status = OPEN` |
+| `ASSIGNED` | Teknisyen atandığında ya da değiştirildiğinde | `assigned_tech_uid` |
+| `STATUS_CHANGED` | Her durum geçişinde | `from_status`, `to_status` |
+
+Her kayıtta işlemi yapan `actor_uid` (kullanıcı UID'si ya da `device:<önek>`) ve zaman damgası bulunur. Geçmiş `GET /api/v1/work-orders/{id}/events` ile, iş emrini görebilen herkes tarafından okunur.
+
+### SLA ihlali
+
+`is_sla_breached`, açık durumdaki (OPEN, ASSIGNED, IN_PROGRESS) ve `sla_deadline < now()` olan iş emirleri için `true` olur.
+
+- Veritabanında saklanmaz; her okumada SQL ifadesi olarak hesaplanır, bu yüzden hiçbir zaman bayatlamaz.
+- Filtre olarak kullanılabilir: `GET /api/v1/work-orders?sla_breached=true`.
+- Kontrol paneli bu alanı kullanır: ihlaldeki işlerin kartı kırmızı ve "SLA İHLALİ" etiketli görünür, haritadaki noktası kırmızı çerçeve alır, üst çubuktaki Kritik SLA sayacının yanında ihlal sayısı gösterilir.
+
+### Sağlık kontrolü
+
+`GET /health` veritabanına `SELECT 1` gönderir. Yanıt gelirse `200 {"status": "ok", "database": "ok"}`, veritabanı erişilemezse ya da 3 saniye içinde yanıt vermezse `503 {"status": "unavailable", "database": "unreachable"}` döner. Böylece yük dengeleyici veya orkestratör, veritabanına ulaşamayan örneğe trafik göndermez.
 
 ## 4. Veri modeli
 
@@ -184,8 +231,11 @@ Bir operatörün **sahaları**, `owner_uid` değeri kendisi olan bir bölgesinin
 | `zones` | `id`, `external_site_id`, `owner_uid`, `name`, `geometry`, `metadata_json` (JSONB) |
 | `work_orders` | `id`, `external_site_id`, `zone_id` (FK), `hardware_node_id`, `reported_by_uid`, `assigned_tech_uid` (FK), `incident_type`, `severity`, `status`, `location`, `priority_score`, `sla_deadline`, `created_at`, `resolved_at` |
 | `telemetry_logs` | `id`, `external_site_id`, `hardware_node_id`, `event_type`, `moisture`, `battery_volts`, `rssi`, `valve_open`, `location`, `recorded_at` |
+| `device_keys` | `id`, `external_site_id`, `hardware_node_id`, `key_prefix`, `key_hash` (SHA-256, unique), `is_active`, `created_at` |
+| `work_order_events` | `id`, `work_order_id` (FK, cascade), `event_type`, `actor_uid`, `from_status`, `to_status`, `assigned_tech_uid`, `created_at` |
 
 - Enum alanlar PostgreSQL'in native enum tipleriyle tutulur.
+- `work_orders.is_sla_breached` bir sütun değil, okuma sırasında hesaplanan bir SQL ifadesidir.
 - Şema yalnızca Alembic migration'larıyla yönetilir.
 
 ## 5. Kurulum ve çalıştırma
@@ -225,7 +275,7 @@ alembic upgrade head                 # PostGIS eklentisi, tablolar, indeksler
 uvicorn app.main:app --reload
 ```
 
-- Sağlık kontrolü: `curl localhost:8000/health` → `{"status":"ok"}`
+- Sağlık kontrolü: `curl localhost:8000/health` → `{"status":"ok","database":"ok"}` (veritabanı erişilemezse `503`)
 - Etkileşimli API dokümantasyonu: http://localhost:8000/docs
 - Kontrol paneli: http://localhost:8000/ — harita, iş emri akışı ve rol bazlı aksiyonlar. Yalnızca production dışında açılır; kullanıcı seçici istekleri `X-Dev-User-Uid` header'ı ile gönderir.
 
@@ -258,9 +308,9 @@ Ardından http://localhost:8000/ adresindeki kontrol panelinde kullanıcı seçi
 ### Testler
 
 ```bash
-pytest                               # 21 birim testi; veritabanı gerektirmez
+pytest                               # 37 birim testi; veritabanı gerektirmez
 
-# Tüm paket (39 test), gerçek PostGIS üzerinde:
+# Tüm paket (69 test), gerçek PostGIS üzerinde:
 TEST_DATABASE_URL=postgresql+asyncpg://<kullanıcı>@localhost:5432/geo_field_ops_test pytest
 ```
 
@@ -270,11 +320,15 @@ TEST_DATABASE_URL=postgresql+asyncpg://<kullanıcı>@localhost:5432/geo_field_op
   - Rol bazlı durum geçişleri
   - Ingest isteklerinin tekrarlara karşı güvenliği
   - Aynı anda gönderilen 8 isteğin tek iş emri üretmesi
+  - Cihaz anahtarlarının hash'lenerek saklanması, saha ve cihaz kapsamı, iptal
+  - Değişiklik geçmişi, SLA ihlali filtresi ve `0003` migration'ının geçmiş verisini doldurması
+  - Firebase kimliğinden rolün çözülmesi (doğrulama mock'lanarak)
+- Birim testleri Firebase token doğrulamasını (`verify_id_token` mock'lanarak: geçerli, süresi dolmuş, geçersiz, anahtar sunucusuna ulaşılamıyor) ve `/health`'in `503` senaryolarını kapsar.
 - Her test şemayı migration'larla sıfırdan kurar (`downgrade base` → `upgrade head`). `TEST_DATABASE_URL`'ye yalnızca silinebilir bir test veritabanı verin.
 
 ## 6. Örnek istekler
 
-Örneklerde yerel geliştirme kimliği (`X-Dev-User-Uid`) kullanılır. Production'da bunun yerine `Authorization: Bearer <Firebase ID token>` gönderilir.
+Kullanıcı isteklerinde yerel geliştirme kimliği (`X-Dev-User-Uid`) kullanılır. Production'da bunun yerine `Authorization: Bearer <Firebase ID token>` gönderilir. Cihazlar her ortamda `X-Device-Key` kullanır.
 
 **Operatör bir saha bölgesi tanımlar:**
 
@@ -285,10 +339,24 @@ curl -X POST localhost:8000/api/v1/zones -H 'X-Dev-User-Uid: op-1' -H 'Content-T
 }'
 ```
 
+**Operatör cihaz için anahtar üretir:**
+
+```bash
+curl -X POST localhost:8000/api/v1/devices/keys -H 'X-Dev-User-Uid: op-1' -H 'Content-Type: application/json' \
+  -d '{"external_site_id": "SITE-1", "hardware_node_id": "N-1"}'
+```
+
+```json
+{"id": "c51b…", "external_site_id": "SITE-1", "hardware_node_id": "N-1", "key_prefix": "dk_0e1c680f",
+ "is_active": true, "created_at": "…", "key": "dk_0e1c680f_RuYy…"}
+```
+
+`key` bir daha gösterilmez; cihaza bu değer yüklenir.
+
 **Cihaz arıza bildirir (`/incidents/ingest`):**
 
 ```bash
-curl -i -X POST localhost:8000/api/v1/incidents/ingest -H 'X-Dev-User-Uid: op-1' -H 'Content-Type: application/json' -d '{
+curl -i -X POST localhost:8000/api/v1/incidents/ingest -H 'X-Device-Key: dk_0e1c680f_RuYy…' -H 'Content-Type: application/json' -d '{
   "external_site_id": "SITE-1", "hardware_node_id": "N-1",
   "latitude": 41.0, "longitude": 29.0, "event_type": "PIPE_BURST",
   "moisture": 88.0, "battery_volts": 3.7, "rssi": -71, "valve_open": true
@@ -304,7 +372,8 @@ curl -i -X POST localhost:8000/api/v1/incidents/ingest -H 'X-Dev-User-Uid: op-1'
   "work_order": {
     "id": "6f1c…", "zone_id": "a3e2…", "hardware_node_id": "N-1",
     "incident_type": "PIPE_BURST", "severity": "CRITICAL", "status": "OPEN",
-    "priority_score": 100, "sla_deadline": "…(+4 saat)",
+    "reported_by_uid": "device:dk_0e1c680f",
+    "priority_score": 100, "sla_deadline": "…(+4 saat)", "is_sla_breached": false,
     "location": {"type": "Point", "coordinates": [29, 41]}
   }
 }
@@ -316,7 +385,7 @@ Aynı istek tekrar gönderilirse (yeniden deneme ya da cihazın sonraki sinyali)
 {"telemetry_log_id": 2, "created": false, "work_order": {"id": "6f1c…", "status": "OPEN", "…": "…"}}
 ```
 
-`event_type` bir arıza değilse (örneğin `"reading"`) yalnızca telemetri kaydedilir ve yanıt `{"created": false, "work_order": null}` olur.
+`event_type` bir arıza değilse (örneğin `"reading"`) yalnızca telemetri kaydedilir ve yanıt `{"created": false, "work_order": null}` olur. Aynı anahtarla başka bir `hardware_node_id` adına gönderilen bildirim `403` alır.
 
 **Admin teknisyen atar, teknisyen işi ilerletir:**
 
@@ -335,6 +404,21 @@ curl "localhost:8000/api/v1/work-orders?near_lon=29.0&near_lat=41.0&radius_m=500
 
 Yanıt, teknisyene atanmış işlerle 500 m içindeki atanmamış OPEN işleri içerir ve öncelik sırasıyla döner.
 
+**SLA'sı aşılmış açık işler ve bir iş emrinin geçmişi:**
+
+```bash
+curl "localhost:8000/api/v1/work-orders?sla_breached=true" -H 'X-Dev-User-Uid: op-1'
+curl localhost:8000/api/v1/work-orders/<id>/events -H 'X-Dev-User-Uid: op-1'
+```
+
+```json
+[
+  {"id": 1, "event_type": "CREATED", "actor_uid": "device:dk_0e1c680f", "from_status": null, "to_status": "OPEN", "assigned_tech_uid": null, "created_at": "…"},
+  {"id": 2, "event_type": "ASSIGNED", "actor_uid": "admin-1", "from_status": null, "to_status": null, "assigned_tech_uid": "tech-1", "created_at": "…"},
+  {"id": 3, "event_type": "STATUS_CHANGED", "actor_uid": "admin-1", "from_status": "OPEN", "to_status": "ASSIGNED", "assigned_tech_uid": null, "created_at": "…"}
+]
+```
+
 ## 7. Proje yapısı
 
 ```
@@ -342,14 +426,14 @@ app/
   main.py                  FastAPI uygulaması, /health, CORS, /api/v1, kontrol paneli (/)
   web/index.html           Tek sayfalık kontrol paneli (harita + iş emri akışı)
   core/config.py           .env tabanlı ayarlar (pydantic-settings)
-  core/security.py         Firebase ID token doğrulama, yerel geliştirme kimliği
+  core/security.py         Firebase ID token doğrulama, yerel geliştirme kimliği, cihaz anahtarı üretimi
   core/triage.py           Önem, öncelik, SLA, durum ve rol geçiş kuralları
-  api/deps.py              Rol çözümleme ve saha erişim kontrolleri
-  api/v1/                  users · zones · work_orders · incidents · logs
-  services/work_orders.py  Bölge çözümleme, tekrarlara karşı güvenli iş emri açma
+  api/deps.py              Rol ve cihaz anahtarı çözümleme, saha erişim kontrolleri
+  api/v1/                  users · zones · work_orders · incidents · logs · devices
+  services/work_orders.py  Bölge çözümleme, tekrarlara karşı güvenli iş emri açma, değişiklik geçmişi
   models/  schemas/        SQLAlchemy modelleri, Pydantic v2 şemaları (GeoJSON)
   db/session.py            Async engine ve session dependency
-migrations/                Alembic (async); 0001 şema, 0002 tekrar önleme indeksi
+migrations/                Alembic (async); 0001 şema, 0002 tekrar önleme indeksi, 0003 cihaz anahtarları ve geçmiş
 scripts/seed_demo.py       Demo verisi (Gaziantep)
 tests/                     Birim testleri; tests/integration → PostGIS gerektirir
 ```
@@ -363,3 +447,5 @@ alembic check                       # modeller ile migration'lar arasında fark 
 ```
 
 `0002` migration'ı, aynı saha, cihaz ve arıza tipi için birden fazla açık iş emri bulunan bir veritabanında başarısız olur. Böyle bir durumda önce mükerrer kayıtları kapatın.
+
+`0003` migration'ı mevcut her iş emri için, `created_at` zamanıyla ve `reported_by_uid` adına bir `CREATED` olayı ekler. Migration'dan önceki atama ve durum değişiklikleri bilinmediği için geçmişe eklenmez.

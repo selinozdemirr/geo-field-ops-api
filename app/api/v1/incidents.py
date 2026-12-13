@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Response, status
 from geoalchemy2 import WKTElement
 
-from app.api.deps import OperatorOrAdmin, ensure_site_access
+from app.api.deps import Device, Reporter, ensure_site_access, forbidden
 from app.core import triage
 from app.db.session import SessionDep
 from app.models import TelemetryLog
@@ -21,11 +21,18 @@ router = APIRouter(prefix="/incidents", tags=["incidents"])
     responses={201: {"model": IncidentIngestResult, "description": "A new work order was opened"}},
 )
 async def ingest_incident(
-    payload: IncidentIngest, response: Response, session: SessionDep, principal: OperatorOrAdmin
+    payload: IncidentIngest, response: Response, session: SessionDep, reporter: Reporter
 ) -> IncidentIngestResult:
     """Store a telemetry reading; if it reports an incident, open a work order unless one is already open
-    for the same site, hardware node and incident type (safe to retry)."""
-    await ensure_site_access(session, principal, payload.external_site_id)
+    for the same site, hardware node and incident type (safe to retry).
+
+    Devices authenticate with the X-Device-Key header and may report only for the site and hardware
+    node their key was issued for. Operators and admins may also report, for their own sites."""
+    if isinstance(reporter, Device):
+        if (payload.external_site_id, payload.hardware_node_id) != (reporter.external_site_id, reporter.hardware_node_id):
+            raise forbidden("This device key is not valid for this site and hardware node")
+    else:
+        await ensure_site_access(session, reporter, payload.external_site_id)
     now = datetime.now(UTC)
     wkt = point_wkt(payload.longitude, payload.latitude)
 
@@ -46,7 +53,7 @@ async def ingest_incident(
                 external_site_id=payload.external_site_id,
                 zone_id=await service.resolve_zone_id(session, payload.external_site_id, wkt),
                 hardware_node_id=payload.hardware_node_id,
-                reported_by_uid=principal.uid,
+                reported_by_uid=reporter.uid,
                 incident_type=incident_type,
                 severity=triage.ingest_severity(incident_type, payload.valve_open),
                 point_wkt=wkt,

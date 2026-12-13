@@ -3,7 +3,7 @@ from datetime import datetime
 from enum import StrEnum
 
 from geoalchemy2 import Geography, WKBElement
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, func, text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, and_, func, text
 from sqlalchemy.orm import Mapped, column_property, mapped_column
 
 from app.models.base import Base, pg_enum
@@ -65,6 +65,10 @@ class WorkOrder(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     location_geojson: Mapped[str] = column_property(func.ST_AsGeoJSON(location))
+    # Computed by the database on every read, so it is always current and can be filtered on.
+    is_sla_breached: Mapped[bool] = column_property(
+        and_(status.column.in_(OPEN_STATUSES), sla_deadline.column < func.now())
+    )
 
     __table_args__ = (
         Index("ix_work_orders_location", "location", postgresql_using="gist"),

@@ -3,15 +3,24 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, not_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import AnyRole, OperatorOrAdmin, Principal, ensure_site_access, forbidden, owned_site_ids
 from app.core import triage
 from app.db.session import SessionDep
-from app.models import IncidentType, RoleType, Severity, UserRole, WorkOrder, WorkOrderStatus
-from app.schemas.work_order import WorkOrderCreate, WorkOrderRead, WorkOrderUpdate
+from app.models import (
+    IncidentType,
+    RoleType,
+    Severity,
+    UserRole,
+    WorkOrder,
+    WorkOrderEvent,
+    WorkOrderEventType,
+    WorkOrderStatus,
+)
+from app.schemas.work_order import WorkOrderCreate, WorkOrderEventRead, WorkOrderRead, WorkOrderUpdate
 from app.services import work_orders as service
 
 router = APIRouter(prefix="/work-orders", tags=["work-orders"])
@@ -53,11 +62,13 @@ async def create_work_order(
     )
     session.add(work_order)
     try:
-        await session.commit()
+        await session.flush()
     except IntegrityError as exc:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "An open work order already exists for this node and incident type"
         ) from exc
+    service.add_created_event(session, work_order)
+    await session.commit()
     await session.refresh(work_order)
     return WorkOrderRead.model_validate(work_order)
 
@@ -72,6 +83,9 @@ async def list_work_orders(
     severity: Severity | None = None,
     incident_type: IncidentType | None = None,
     assigned_tech_uid: str | None = None,
+    sla_breached: Annotated[
+        bool | None, Query(description="true: open work orders past their SLA deadline; false: all others")
+    ] = None,
     near_lon: Annotated[float | None, Query(ge=-180, le=180)] = None,
     near_lat: Annotated[float | None, Query(ge=-90, le=90)] = None,
     radius_m: Annotated[float, Query(gt=0, le=100_000)] = 1_000,
@@ -99,6 +113,8 @@ async def list_work_orders(
         WorkOrder.assigned_tech_uid: assigned_tech_uid,
     }
     stmt = stmt.where(*(column == value for column, value in filters.items() if value is not None))
+    if sla_breached is not None:
+        stmt = stmt.where(WorkOrder.is_sla_breached if sla_breached else not_(WorkOrder.is_sla_breached))
     if nearby:
         center = func.ST_GeogFromText(f"SRID=4326;POINT({near_lon} {near_lat})")
         stmt = stmt.where(func.ST_DWithin(WorkOrder.location, center, radius_m))
@@ -111,6 +127,16 @@ async def list_work_orders(
 @router.get("/{work_order_id}", response_model=WorkOrderRead)
 async def get_work_order(work_order_id: uuid.UUID, session: SessionDep, principal: AnyRole) -> WorkOrderRead:
     return WorkOrderRead.model_validate(await _get_visible(session, principal, work_order_id))
+
+
+@router.get("/{work_order_id}/events", response_model=list[WorkOrderEventRead])
+async def list_work_order_events(
+    work_order_id: uuid.UUID, session: SessionDep, principal: AnyRole
+) -> list[WorkOrderEventRead]:
+    """The work order's history, oldest first. Visible to whoever may see the work order."""
+    await _get_visible(session, principal, work_order_id)
+    stmt = select(WorkOrderEvent).where(WorkOrderEvent.work_order_id == work_order_id).order_by(WorkOrderEvent.id)
+    return [WorkOrderEventRead.model_validate(event) for event in await session.scalars(stmt)]
 
 
 @router.patch("/{work_order_id}", response_model=WorkOrderRead)
@@ -129,6 +155,14 @@ async def update_work_order(
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "assigned_tech_uid must be a technician")
         if work_order.status not in (WorkOrderStatus.OPEN, WorkOrderStatus.ASSIGNED):
             raise HTTPException(status.HTTP_409_CONFLICT, f"Cannot reassign a {work_order.status} work order")
+        if payload.assigned_tech_uid != work_order.assigned_tech_uid:
+            service.add_event(
+                session,
+                work_order.id,
+                WorkOrderEventType.ASSIGNED,
+                principal.uid,
+                assigned_tech_uid=payload.assigned_tech_uid,
+            )
         work_order.assigned_tech_uid = payload.assigned_tech_uid
 
     target = payload.status
@@ -148,6 +182,14 @@ async def update_work_order(
             work_order.resolved_at = datetime.now(UTC)
         elif target != WorkOrderStatus.VERIFIED:
             work_order.resolved_at = None
+        service.add_event(
+            session,
+            work_order.id,
+            WorkOrderEventType.STATUS_CHANGED,
+            principal.uid,
+            from_status=work_order.status,
+            to_status=target,
+        )
         work_order.status = target
 
     await session.commit()

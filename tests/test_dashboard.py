@@ -39,3 +39,11 @@ async def test_critical_sla_counter_includes_new_critical_work_orders(client):
     assert "const SLA_WARNING_MS = 4 * 3600 * 1000;" in html
     assert triage.SLA_WINDOW[Severity.CRITICAL] == timedelta(hours=4)
     assert 'order.severity === "CRITICAL" ||' in html
+
+
+async def test_sla_breach_comes_from_the_server_and_is_shown(client):
+    html = (await client.get("/")).text
+    assert "order.is_sla_breached" in html  # cards, map and counter use the API's flag
+    assert 'id="stat-breached"' in html
+    assert "SLA İHLALİ" in html
+    assert "return order.is_sla_breached || " in html  # breached orders always count as critical SLA

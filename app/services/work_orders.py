@@ -1,4 +1,4 @@
-"""Work order creation shared by the work order and incident ingest endpoints."""
+"""Work order creation and history, shared by the work order and incident ingest endpoints."""
 
 import uuid
 from datetime import datetime
@@ -11,7 +11,16 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import triage
-from app.models import OPEN_STATUSES, IncidentType, Severity, WorkOrder, WorkOrderStatus, Zone
+from app.models import (
+    OPEN_STATUSES,
+    IncidentType,
+    Severity,
+    WorkOrder,
+    WorkOrderEvent,
+    WorkOrderEventType,
+    WorkOrderStatus,
+    Zone,
+)
 from app.models.work_order import OPEN_STATUS_PREDICATE
 
 
@@ -61,6 +70,35 @@ def new_work_order_values(
     }
 
 
+def add_event(
+    session: AsyncSession,
+    work_order_id: uuid.UUID,
+    event_type: WorkOrderEventType,
+    actor_uid: str,
+    *,
+    from_status: WorkOrderStatus | None = None,
+    to_status: WorkOrderStatus | None = None,
+    assigned_tech_uid: str | None = None,
+) -> None:
+    """Record one change in the work order's history, in the caller's transaction."""
+    session.add(
+        WorkOrderEvent(
+            work_order_id=work_order_id,
+            event_type=event_type,
+            actor_uid=actor_uid,
+            from_status=from_status,
+            to_status=to_status,
+            assigned_tech_uid=assigned_tech_uid,
+        )
+    )
+
+
+def add_created_event(session: AsyncSession, work_order: WorkOrder) -> None:
+    add_event(
+        session, work_order.id, WorkOrderEventType.CREATED, work_order.reported_by_uid, to_status=work_order.status
+    )
+
+
 async def open_or_get_incident(session: AsyncSession, values: dict[str, Any]) -> tuple[WorkOrder, bool]:
     """Return the open work order for (site, node, incident type), opening one if there is none.
 
@@ -86,5 +124,7 @@ async def open_or_get_incident(session: AsyncSession, values: dict[str, Any]) ->
         if (existing := await session.scalar(find_open)) is not None:
             return existing, False
         if (new_id := await session.scalar(insert_new)) is not None:
-            return await session.get(WorkOrder, new_id), True
+            work_order = await session.get(WorkOrder, new_id)
+            add_created_event(session, work_order)
+            return work_order, True
     raise RuntimeError("Could not open or find the work order")
