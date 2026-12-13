@@ -227,6 +227,7 @@ uvicorn app.main:app --reload
 
 - Sağlık kontrolü: `curl localhost:8000/health` → `{"status":"ok"}`
 - Etkileşimli API dokümantasyonu: http://localhost:8000/docs
+- Kontrol paneli: http://localhost:8000/ — harita, iş emri akışı ve rol bazlı aksiyonlar. Yalnızca production dışında açılır; kullanıcı seçici istekleri `X-Dev-User-Uid` header'ı ile gönderir.
 
 ### İlk admin kullanıcısını oluşturma
 
@@ -244,12 +245,22 @@ curl -X PUT localhost:8000/api/v1/users/op-1 -H 'X-Dev-User-Uid: <firebase-uid>'
   -H 'Content-Type: application/json' -d '{"role":"operator","email":"op@example.com"}'
 ```
 
+### Demo verisi
+
+Gaziantep'te iki bölge (`GZT-01` sahası), `admin-1`, `op-1` ve `tech-1` kullanıcıları ve farklı öncelik ve durumlarda altı iş emri yükler. Script tekrar çalıştırılabilir; demo sahası zaten varsa yeni kayıt eklemez.
+
+```bash
+python -m scripts.seed_demo
+```
+
+Ardından http://localhost:8000/ adresindeki kontrol panelinde kullanıcı seçiciyle roller arasında geçiş yapabilirsiniz.
+
 ### Testler
 
 ```bash
-pytest                               # 18 birim testi; veritabanı gerektirmez
+pytest                               # 21 birim testi; veritabanı gerektirmez
 
-# Tüm paket (35 test), gerçek PostGIS üzerinde:
+# Tüm paket (39 test), gerçek PostGIS üzerinde:
 TEST_DATABASE_URL=postgresql+asyncpg://<kullanıcı>@localhost:5432/geo_field_ops_test pytest
 ```
 
@@ -328,7 +339,8 @@ Yanıt, teknisyene atanmış işlerle 500 m içindeki atanmamış OPEN işleri i
 
 ```
 app/
-  main.py                  FastAPI uygulaması, /health, CORS, /api/v1
+  main.py                  FastAPI uygulaması, /health, CORS, /api/v1, kontrol paneli (/)
+  web/index.html           Tek sayfalık kontrol paneli (harita + iş emri akışı)
   core/config.py           .env tabanlı ayarlar (pydantic-settings)
   core/security.py         Firebase ID token doğrulama, yerel geliştirme kimliği
   core/triage.py           Önem, öncelik, SLA, durum ve rol geçiş kuralları
@@ -338,6 +350,7 @@ app/
   models/  schemas/        SQLAlchemy modelleri, Pydantic v2 şemaları (GeoJSON)
   db/session.py            Async engine ve session dependency
 migrations/                Alembic (async); 0001 şema, 0002 tekrar önleme indeksi
+scripts/seed_demo.py       Demo verisi (Gaziantep)
 tests/                     Birim testleri; tests/integration → PostGIS gerektirir
 ```
 

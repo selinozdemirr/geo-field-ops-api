@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Saha Operasyon Paneli</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+  <style>
+    html, body { height: 100%; }
+    .leaflet-container { font: inherit; }
+    .leaflet-popup-content { margin: 12px 14px; }
+  </style>
+</head>
+<body class="h-full bg-slate-100 text-slate-800 antialiased">
+<div class="flex h-full flex-col">
+
+  <!-- Top bar -->
+  <header class="flex h-16 shrink-0 items-center gap-6 border-b border-slate-200 bg-white px-5">
+    <div class="flex items-center gap-2.5">
+      <div class="grid h-8 w-8 place-items-center rounded-md bg-slate-900 text-xs font-bold text-white">SO</div>
+      <div class="leading-tight">
+        <div class="text-sm font-semibold">Saha Operasyon Paneli</div>
+        <div class="text-xs text-slate-500">Arıza, bakım ve iş emri yönetimi</div>
+      </div>
+    </div>
+
+    <div class="flex items-center gap-2 border-l border-slate-200 pl-6 text-sm">
+      <label for="user" class="text-slate-500">Kullanıcı</label>
+      <select id="user" class="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-400">
+        <option value="admin-1">admin-1</option>
+        <option value="op-1">op-1</option>
+        <option value="tech-1">tech-1</option>
+      </select>
+      <span id="role-badge" class="rounded-full px-2.5 py-0.5 text-xs font-medium"></span>
+    </div>
+
+    <div class="ml-auto flex items-center gap-3" title="Görünür iş emirleri üzerinden hesaplanır">
+      <div class="rounded-lg border border-slate-200 px-4 py-1.5">
+        <div class="text-[11px] uppercase tracking-wide text-slate-500">Açık Arıza</div>
+        <div id="stat-open" class="text-lg font-semibold tabular-nums">–</div>
+      </div>
+      <div class="rounded-lg border border-red-200 bg-red-50 px-4 py-1.5">
+        <div class="text-[11px] uppercase tracking-wide text-red-700">Kritik SLA <span class="normal-case">(&lt; 2 sa)</span></div>
+        <div id="stat-sla" class="text-lg font-semibold tabular-nums text-red-700">–</div>
+      </div>
+      <div class="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-1.5">
+        <div class="text-[11px] uppercase tracking-wide text-emerald-700">Çözülen</div>
+        <div id="stat-resolved" class="text-lg font-semibold tabular-nums text-emerald-700">–</div>
+      </div>
+    </div>
+  </header>
+
+  <main class="flex min-h-0 flex-1">
+    <!-- Map -->
+    <section class="relative min-w-0 flex-1">
+      <div id="map" class="absolute inset-0"></div>
+
+      <div id="map-hint" class="pointer-events-none absolute left-1/2 top-3 z-[1000] -translate-x-1/2 rounded-full bg-slate-900/80 px-3 py-1 text-xs text-white">
+        Arıza bildirmek için haritaya tıklayın
+      </div>
+
+      <div class="absolute bottom-6 left-3 z-[1000] rounded-lg border border-slate-200 bg-white/95 px-3 py-2 text-xs shadow-sm">
+        <div class="mb-1 font-medium text-slate-600">Önem derecesi</div>
+        <div class="flex flex-col gap-1">
+          <span class="flex items-center gap-2"><i class="h-2.5 w-2.5 rounded-full bg-red-600"></i>Kritik</span>
+          <span class="flex items-center gap-2"><i class="h-2.5 w-2.5 rounded-full bg-orange-600"></i>Yüksek</span>
+          <span class="flex items-center gap-2"><i class="h-2.5 w-2.5 rounded-full bg-yellow-500"></i>Orta</span>
+          <span class="flex items-center gap-2"><i class="h-2.5 w-2.5 rounded-full bg-slate-500"></i>Düşük</span>
+          <span class="mt-1 flex items-center gap-2"><i class="h-2.5 w-3.5 border border-blue-600 bg-blue-600/15"></i>Bölge</span>
+        </div>
+      </div>
+
+      <!-- Report form -->
+      <form id="report-form" class="absolute right-4 top-4 z-[1000] hidden w-80 rounded-xl border border-slate-200 bg-white p-4 shadow-xl">
+        <div class="mb-3 flex items-center justify-between">
+          <h3 class="text-sm font-semibold">Arıza Bildir</h3>
+          <button type="button" data-close class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label="Kapat">✕</button>
+        </div>
+        <div class="space-y-3 text-sm">
+          <div id="report-warning" role="alert" class="hidden rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"></div>
+          <label class="block">
+            <span class="text-xs text-slate-500">Saha</span>
+            <input name="site" list="site-options" required maxlength="64" placeholder="SITE-1"
+                   class="mt-1 w-full rounded-md border border-slate-300 px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-slate-400">
+            <datalist id="site-options"></datalist>
+          </label>
+          <div class="grid grid-cols-2 gap-2">
+            <label class="block">
+              <span class="text-xs text-slate-500">Olay tipi</span>
+              <select name="incident_type" class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5">
+                <option value="PIPE_BURST">Boru patlaması</option>
+                <option value="VALVE_STUCK">Vana sıkışması</option>
+                <option value="LOW_BATTERY">Düşük pil</option>
+                <option value="SENSOR_DRIFT">Sensör sapması</option>
+                <option value="ROUTINE_MAINTENANCE">Rutin bakım</option>
+              </select>
+            </label>
+            <label class="block">
+              <span class="text-xs text-slate-500">Önem</span>
+              <select name="severity" class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5">
+                <option value="CRITICAL">Kritik</option>
+                <option value="HIGH" selected>Yüksek</option>
+                <option value="MEDIUM">Orta</option>
+                <option value="LOW">Düşük</option>
+              </select>
+            </label>
+          </div>
+          <label class="block">
+            <span class="text-xs text-slate-500">Cihaz ID (isteğe bağlı)</span>
+            <input name="node" maxlength="64" placeholder="N-1"
+                   class="mt-1 w-full rounded-md border border-slate-300 px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-slate-400">
+          </label>
+          <div class="grid grid-cols-2 gap-2">
+            <label class="block">
+              <span class="text-xs text-slate-500">Enlem</span>
+              <input name="lat" readonly class="mt-1 w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 tabular-nums">
+            </label>
+            <label class="block">
+              <span class="text-xs text-slate-500">Boylam</span>
+              <input name="lon" readonly class="mt-1 w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 tabular-nums">
+            </label>
+          </div>
+          <button type="submit" class="w-full rounded-md bg-slate-900 px-3 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50">
+            İş emri oluştur
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Work order feed -->
+    <aside class="flex w-[440px] shrink-0 flex-col border-l border-slate-200 bg-white">
+      <div class="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+        <div>
+          <h2 class="text-sm font-semibold">İş Emirleri</h2>
+          <p id="list-caption" class="text-xs text-slate-500">Öncelik skoruna göre</p>
+        </div>
+        <button id="refresh" class="rounded-md border border-slate-300 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50">Yenile</button>
+      </div>
+      <div id="notice" class="hidden border-b border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900"></div>
+      <div id="list" class="min-h-0 flex-1 space-y-2 overflow-y-auto p-3"></div>
+    </aside>
+  </main>
+</div>
+
+<div id="toast" class="fixed bottom-5 left-1/2 z-[2000] hidden -translate-x-1/2 rounded-md px-4 py-2 text-sm text-white shadow-lg"></div>
+
+<script>
+"use strict";
+
+// ---- Constants --------------------------------------------------------------
+const API = "/api/v1";
+const OPEN_STATUSES = new Set(["OPEN", "ASSIGNED", "IN_PROGRESS"]);
+const SLA_WARNING_MS = 2 * 3600 * 1000;
+const REPORTING_ROLES = new Set(["operator", "admin"]);
+const DEFAULT_VIEW = { center: [37.07, 37.38], zoom: 13 };  // Gaziantep demo sites
+
+const SEVERITY = {
+  CRITICAL: { label: "Kritik", color: "#dc2626", badge: "bg-red-100 text-red-800" },
+  HIGH:     { label: "Yüksek", color: "#ea580c", badge: "bg-orange-100 text-orange-800" },
+  MEDIUM:   { label: "Orta",   color: "#eab308", badge: "bg-yellow-100 text-yellow-800" },
+  LOW:      { label: "Düşük",  color: "#64748b", badge: "bg-slate-100 text-slate-700" },
+};
+const STATUS = {
+  OPEN:        { label: "Açık",      badge: "bg-blue-50 text-blue-700 ring-blue-200" },
+  ASSIGNED:    { label: "Atandı",    badge: "bg-indigo-50 text-indigo-700 ring-indigo-200" },
+  IN_PROGRESS: { label: "İşlemde",   badge: "bg-amber-50 text-amber-700 ring-amber-200" },
+  RESOLVED:    { label: "Çözüldü",   badge: "bg-emerald-50 text-emerald-700 ring-emerald-200" },
+  VERIFIED:    { label: "Onaylandı", badge: "bg-slate-100 text-slate-600 ring-slate-200" },
+};
+const INCIDENT = {
+  PIPE_BURST: "Boru patlaması", VALVE_STUCK: "Vana sıkışması", LOW_BATTERY: "Düşük pil",
+  SENSOR_DRIFT: "Sensör sapması", ROUTINE_MAINTENANCE: "Rutin bakım",
+};
+const ROLE = {
+  admin:      { label: "Admin",     badge: "bg-slate-900 text-white" },
+  operator:   { label: "Operatör",  badge: "bg-blue-100 text-blue-800" },
+  technician: { label: "Teknisyen", badge: "bg-emerald-100 text-emerald-800" },
+};
+
+// ---- State ------------------------------------------------------------------
+const state = {
+  uid: localStorage.getItem("dashboard.uid") || "admin-1",
+  role: null,
+  zones: [],
+  orders: [],
+  technicians: [],
+  selectedId: null,
+  fitted: false,
+  searchArea: null,
+};
+
+const $ = (id) => document.getElementById(id);
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => (
+  { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+));
+
+// ---- API --------------------------------------------------------------------
+async function api(path, { method = "GET", body, params } = {}) {
+  const url = new URL(API + path, location.origin);
+  for (const [key, value] of Object.entries(params || {})) {
+    if (value !== undefined && value !== null) url.searchParams.set(key, value);
+  }
+  const headers = { "X-Dev-User-Uid": state.uid };
+  if (body) headers["Content-Type"] = "application/json";
+  const response = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = data && data.detail;
+    const message = typeof detail === "string" ? detail
+      : Array.isArray(detail) ? detail.map((d) => d.msg).join("; ")
+      : response.statusText;
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
+// ---- Formatting -------------------------------------------------------------
+function duration(ms) {
+  const minutes = Math.floor(Math.abs(ms) / 60000);
+  const hours = Math.floor(minutes / 60);
+  if (hours >= 24) return `${Math.floor(hours / 24)} g ${hours % 24} sa`;
+  if (hours > 0) return `${hours} sa ${minutes % 60} dk`;
+  return `${minutes} dk`;
+}
+
+function slaInfo(order) {
+  if (!OPEN_STATUSES.has(order.status)) {
+    const at = order.resolved_at ? new Date(order.resolved_at).toLocaleString("tr-TR", { dateStyle: "short", timeStyle: "short" }) : "";
+    return { text: at ? `Çözüm: ${at}` : "", tone: "text-slate-500" };
+  }
+  const remaining = new Date(order.sla_deadline) - Date.now();
+  if (remaining < 0) return { text: `SLA ${duration(remaining)} aşıldı`, tone: "text-red-700 font-medium" };
+  if (remaining < SLA_WARNING_MS) return { text: `SLA: ${duration(remaining)} kaldı`, tone: "text-red-600 font-medium" };
+  return { text: `SLA: ${duration(remaining)} kaldı`, tone: "text-slate-500" };
+}
+
+function isSlaCritical(order) {
+  return OPEN_STATUSES.has(order.status) && new Date(order.sla_deadline) - Date.now() < SLA_WARNING_MS;
+}
+
+const zoneName = (zoneId) => (state.zones.find((z) => z.id === zoneId) || {}).name;
+const latLngOf = (order) => [order.location.coordinates[1], order.location.coordinates[0]];
+
+// ---- Toast ------------------------------------------------------------------
+let toastTimer;
+function toast(message, tone = "info") {
+  const el = $("toast");
+  el.textContent = message;
+  el.className = "fixed bottom-5 left-1/2 z-[2000] -translate-x-1/2 rounded-md px-4 py-2 text-sm text-white shadow-lg "
+    + ({ error: "bg-red-700", success: "bg-emerald-700", info: "bg-slate-800" }[tone]);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 4000);
+}
+
+// ---- Map --------------------------------------------------------------------
+const map = L.map("map", { zoomControl: true }).setView(DEFAULT_VIEW.center, DEFAULT_VIEW.zoom);
+map.attributionControl.setPrefix(false);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19,
+  attribution: "&copy; OpenStreetMap contributors",
+}).addTo(map);
+
+const zoneLayer = L.featureGroup().addTo(map);
+const orderLayer = L.featureGroup().addTo(map);
+const searchLayer = L.layerGroup().addTo(map);
+const draftLayer = L.layerGroup().addTo(map);
+const markers = new Map();
+
+function popupHtml(order) {
+  const sev = SEVERITY[order.severity], st = STATUS[order.status], sla = slaInfo(order);
+  return `
+    <div class="min-w-48 text-xs leading-relaxed">
+      <div class="mb-1 text-sm font-semibold">${esc(INCIDENT[order.incident_type])}</div>
+      <div><span class="text-slate-500">Önem:</span> ${esc(sev.label)} · <span class="text-slate-500">Öncelik:</span> ${order.priority_score}</div>
+      <div><span class="text-slate-500">Durum:</span> ${esc(st.label)}</div>
+      <div><span class="text-slate-500">Saha:</span> ${esc(order.external_site_id)}${order.hardware_node_id ? ` · ${esc(order.hardware_node_id)}` : ""}</div>
+      <div><span class="text-slate-500">Teknisyen:</span> ${esc(order.assigned_tech_uid || "—")}</div>
+      <div class="${sla.tone}">${esc(sla.text)}</div>
+    </div>`;
+}
+
+function renderMap() {
+  zoneLayer.clearLayers();
+  orderLayer.clearLayers();
+  searchLayer.clearLayers();
+  markers.clear();
+
+  for (const zone of state.zones) {
+    L.geoJSON(zone.geometry, {
+      bubblingMouseEvents: false,
+      style: { color: "#2563eb", weight: 1.5, fillColor: "#2563eb", fillOpacity: 0.08 },
+      pointToLayer: (_, latlng) => L.circleMarker(latlng, {
+        radius: 5, color: "#2563eb", weight: 1.5, fillColor: "#fff", fillOpacity: 1, bubblingMouseEvents: false,
+      }),
+    })
+      .bindTooltip(`${esc(zone.name)} · ${esc(zone.external_site_id)}`, { sticky: true })
+      .on("click", (e) => openReport(e.latlng, zone.external_site_id))
+      .addTo(zoneLayer);
+  }
+
+  for (const order of state.orders) {
+    const open = OPEN_STATUSES.has(order.status);
+    const marker = L.circleMarker(latLngOf(order), {
+      radius: open ? 8 : 6,
+      color: order.id === state.selectedId ? "#0f172a" : "#ffffff",
+      weight: order.id === state.selectedId ? 3 : 2,
+      fillColor: SEVERITY[order.severity].color,
+      fillOpacity: open ? 0.95 : 0.35,
+      bubblingMouseEvents: false,
+    })
+      .bindPopup(popupHtml(order))
+      .on("click", () => selectOrder(order.id, { pan: false }))
+      .addTo(orderLayer);
+    markers.set(order.id, marker);
+  }
+
+  if (state.searchArea) {
+    L.circle(state.searchArea.center, {
+      radius: state.searchArea.radius, color: "#0f172a", weight: 1, dashArray: "4 6", fill: false, interactive: false,
+    }).addTo(searchLayer);
+  }
+
+  if (!state.fitted) {
+    const bounds = L.featureGroup([...zoneLayer.getLayers(), ...orderLayer.getLayers()]).getBounds();
+    if (bounds.isValid()) map.fitBounds(bounds.pad(0.2), { maxZoom: 16 });
+    state.fitted = true;
+  }
+}
+
+// ---- Work order feed ----------------------------------------------------------
+function actionButtons(order) {
+  const role = state.role, mine = order.assigned_tech_uid === state.uid;
+  const button = (action, label, style) =>
+    `<button data-action="${action}" class="rounded-md px-2.5 py-1 text-xs font-medium ${style} disabled:opacity-50">${label}</button>`;
+  const html = [];
+
+  if (role === "admin" && (order.status === "OPEN" || order.status === "ASSIGNED")) {
+    const options = state.technicians.map((t) =>
+      `<option value="${esc(t.firebase_uid)}" ${t.firebase_uid === order.assigned_tech_uid ? "selected" : ""}>${esc(t.full_name || t.firebase_uid)}</option>`
+    ).join("");
+    html.push(options
+      ? `<select data-tech class="rounded-md border border-slate-300 bg-white px-1.5 py-1 text-xs">${options}</select>`
+        + button("assign", order.status === "OPEN" ? "Ata" : "Yeniden ata", "border border-slate-300 text-slate-700 hover:bg-slate-50")
+      : `<span class="text-xs text-slate-400">Atanabilecek teknisyen yok</span>`);
+  }
+  if (order.status === "ASSIGNED" && (role === "admin" || (role === "technician" && mine))) {
+    html.push(button("IN_PROGRESS", "İşleme Al", "bg-slate-900 text-white hover:bg-slate-700"));
+  }
+  if (order.status === "IN_PROGRESS" && (role === "admin" || (role === "technician" && mine))) {
+    html.push(button("RESOLVED", "Çözüldü İşaretle", "bg-emerald-600 text-white hover:bg-emerald-700"));
+  }
+  if (order.status === "RESOLVED" && (role === "admin" || role === "operator")) {
+    html.push(button("VERIFIED", "Onayla (Verify)", "bg-blue-600 text-white hover:bg-blue-700"));
+  }
+  return html.length ? `<div class="mt-3 flex flex-wrap items-center gap-2">${html.join("")}</div>` : "";
+}
+
+function orderCard(order) {
+  const sev = SEVERITY[order.severity], st = STATUS[order.status], sla = slaInfo(order);
+  const open = OPEN_STATUSES.has(order.status);
+  const zone = order.zone_id ? (zoneName(order.zone_id) || "Bölge") : "Bölge dışı";
+  const selected = order.id === state.selectedId ? "border-slate-900 ring-1 ring-slate-900" : "border-slate-200 hover:border-slate-300";
+  return `
+    <article data-id="${esc(order.id)}" class="cursor-pointer rounded-lg border bg-white p-3 transition ${selected} ${open ? "" : "opacity-70"}">
+      <div class="flex items-start justify-between gap-3">
+        <div class="flex min-w-0 items-center gap-2">
+          <span class="h-2.5 w-2.5 shrink-0 rounded-full" style="background:${sev.color}"></span>
+          <span class="truncate text-sm font-medium">${esc(INCIDENT[order.incident_type])}</span>
+        </div>
+        <span class="shrink-0 rounded bg-slate-900 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-white" title="Öncelik skoru">${order.priority_score}</span>
+      </div>
+      <div class="mt-1 truncate text-xs text-slate-500">
+        ${esc(order.external_site_id)} · ${esc(zone)}${order.hardware_node_id ? ` · ${esc(order.hardware_node_id)}` : ""}
+      </div>
+      <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+        <span class="rounded px-1.5 py-0.5 font-medium ${sev.badge}">${sev.label}</span>
+        <span class="rounded px-1.5 py-0.5 font-medium ring-1 ring-inset ${st.badge}">${st.label}</span>
+        <span class="ml-auto ${sla.tone}">${esc(sla.text)}</span>
+      </div>
+      <div class="mt-1 text-xs text-slate-500">Teknisyen: <span class="text-slate-700">${esc(order.assigned_tech_uid || "—")}</span></div>
+      ${actionButtons(order)}
+    </article>`;
+}
+
+function sortedOrders() {
+  // Active work first, then closed; within each group by priority score and SLA deadline.
+  return [...state.orders].sort((a, b) =>
+    (OPEN_STATUSES.has(b.status) - OPEN_STATUSES.has(a.status))
+    || (b.priority_score - a.priority_score)
+    || (new Date(a.sla_deadline) - new Date(b.sla_deadline)));
+}
+
+function renderList() {
+  const orders = sortedOrders();
+  $("list-caption").textContent = `${orders.length} kayıt · öncelik skoruna göre`
+    + (state.role === "technician" ? " · haritadaki alan içindeki açık işler dahil" : "");
+  $("list").innerHTML = orders.length
+    ? orders.map(orderCard).join("")
+    : `<div class="px-2 py-10 text-center text-sm text-slate-400">Gösterilecek iş emri yok.</div>`;
+}
+
+function renderStats() {
+  const orders = state.orders;
+  $("stat-open").textContent = state.role ? orders.filter((o) => OPEN_STATUSES.has(o.status)).length : "–";
+  $("stat-sla").textContent = state.role ? orders.filter(isSlaCritical).length : "–";
+  $("stat-resolved").textContent = state.role ? orders.filter((o) => !OPEN_STATUSES.has(o.status)).length : "–";
+}
+
+function renderRole() {
+  const badge = $("role-badge");
+  const role = ROLE[state.role];
+  badge.textContent = role ? role.label : "Rol yok";
+  badge.className = "rounded-full px-2.5 py-0.5 text-xs font-medium " + (role ? role.badge : "bg-amber-100 text-amber-800");
+  $("map-hint").textContent = REPORTING_ROLES.has(state.role)
+    ? "Arıza bildirmek için haritaya tıklayın"
+    : state.role === "technician"
+      ? "Haritayı kaydırarak yakındaki açık işleri görün"
+      : "Seçili kullanıcının rolü yok";
+  updateReportPermission();
+  $("site-options").innerHTML = [...new Set(state.zones.map((z) => z.external_site_id))]
+    .map((site) => `<option value="${esc(site)}"></option>`).join("");
+}
+
+function showNotice(html) {
+  $("notice").innerHTML = html || "";
+  $("notice").classList.toggle("hidden", !html);
+}
+
+function render() {
+  renderRole();
+  renderStats();
+  renderMap();
+  renderList();
+}
+
+// ---- Loading ----------------------------------------------------------------
+function searchArea() {
+  const center = map.getCenter().wrap();
+  const radius = Math.max(1, Math.min(100000, Math.round(center.distanceTo(map.getBounds().getNorthEast()))));
+  return { center: [center.lat, center.lng], radius };
+}
+
+async function loadOrders() {
+  if (state.role !== "technician") {
+    state.orders = await api("/work-orders", { params: { limit: 500 } });
+    state.searchArea = null;
+    return;
+  }
+  // Technicians: their own work orders, plus unassigned OPEN ones within the visible map area (ST_DWithin).
+  const area = searchArea();
+  const [mine, nearby] = await Promise.all([
+    api("/work-orders", { params: { limit: 500 } }),
+    api("/work-orders", {
+      params: { limit: 500, near_lat: area.center[0].toFixed(6), near_lon: area.center[1].toFixed(6), radius_m: area.radius },
+    }),
+  ]);
+  state.orders = [...new Map([...mine, ...nearby].map((o) => [o.id, o])).values()];
+  state.searchArea = area;
+}
+
+async function loadAll() {
+  try {
+    state.role = (await api("/users/me")).role;
+  } catch (error) {
+    state.role = null;
+    state.zones = state.orders = state.technicians = [];
+    showNotice(error.status === 403
+      ? `<b>${esc(state.uid)}</b> için tanımlı bir rol yok. İlk admin'i terminalden ekleyin:<br>
+         <code class="mt-1 block rounded bg-white/70 px-2 py-1">psql -d geo_field_ops -c "INSERT INTO user_roles (firebase_uid, role) VALUES ('admin-1', 'admin');"</code>
+         Diğer kullanıcıları admin-1 ile <code>PUT /api/v1/users/{uid}</code> üzerinden ekleyin (<a class="underline" href="/docs" target="_blank">/docs</a>).`
+      : `Sunucuya ulaşılamadı: ${esc(error.message)}`);
+    render();
+    return;
+  }
+  showNotice("");
+  try {
+    const [zones, technicians] = await Promise.all([
+      state.role === "technician" ? [] : api("/zones", { params: { limit: 500 } }),
+      state.role === "admin" ? api("/users", { params: { role: "technician", limit: 500 } }) : [],
+      loadOrders(),
+    ]);
+    state.zones = zones;
+    state.technicians = technicians;
+  } catch (error) {
+    toast(`Veriler yüklenemedi: ${error.message}`, "error");
+  }
+  render();
+}
+
+// ---- Interactions -------------------------------------------------------------
+function selectOrder(id, { pan = true } = {}) {
+  state.selectedId = id;
+  const order = state.orders.find((o) => o.id === id);
+  renderMap();
+  renderList();
+  const marker = markers.get(id);
+  if (order && marker) {
+    if (pan) map.flyTo(latLngOf(order), Math.max(map.getZoom(), 15), { duration: 0.6 });
+    marker.openPopup();
+  }
+  const card = document.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  if (card) card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+$("list").addEventListener("click", async (event) => {
+  const card = event.target.closest("[data-id]");
+  if (!card) return;
+  const button = event.target.closest("[data-action]");
+  if (!button) {
+    if (!event.target.closest("select")) selectOrder(card.dataset.id);
+    return;
+  }
+
+  const action = button.dataset.action;
+  const body = action === "assign"
+    ? { assigned_tech_uid: card.querySelector("[data-tech]").value }
+    : { status: action };
+  button.disabled = true;
+  try {
+    const updated = await api(`/work-orders/${encodeURIComponent(card.dataset.id)}`, { method: "PATCH", body });
+    toast(`İş emri güncellendi: ${STATUS[updated.status].label}`, "success");
+    await loadAll();
+  } catch (error) {
+    toast(`${error.status || ""} ${error.message}`.trim(), "error");
+    button.disabled = false;
+  }
+});
+
+const form = $("report-form");
+
+const canReport = () => REPORTING_ROLES.has(state.role);
+
+// The form opens for every role; users who may not report see why, instead of a silent no-op.
+function updateReportPermission() {
+  const warning = $("report-warning");
+  const reason = canReport() ? ""
+    : state.role === "technician" ? "Teknisyenler arıza kaydı açamaz."
+    : `Seçili kullanıcının (${state.uid}) tanımlı bir rolü yok.`;
+  warning.textContent = reason ? `${reason} Arıza bildirmek için op-1 veya admin-1 seçin.` : "";
+  warning.classList.toggle("hidden", !reason);
+  form.querySelector("[type=submit]").disabled = !canReport();
+}
+
+function openReport(latlng, site) {
+  updateReportPermission();
+  form.lat.value = latlng.lat.toFixed(6);
+  form.lon.value = latlng.lng.toFixed(6);
+  if (site) form.site.value = site;
+  else if (!form.site.value && state.zones.length) form.site.value = state.zones[0].external_site_id;
+  form.classList.remove("hidden");
+  draftLayer.clearLayers();
+  L.circleMarker(latlng, { radius: 7, color: "#0f172a", weight: 2, dashArray: "2 3", fillOpacity: 0, interactive: false })
+    .addTo(draftLayer);
+}
+
+function closeReport() {
+  form.classList.add("hidden");
+  draftLayer.clearLayers();
+}
+
+form.querySelector("[data-close]").addEventListener("click", closeReport);
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!canReport()) return updateReportPermission();
+  const submit = form.querySelector("[type=submit]");
+  submit.disabled = true;
+  try {
+    const created = await api("/work-orders", {
+      method: "POST",
+      body: {
+        external_site_id: form.site.value.trim(),
+        incident_type: form.incident_type.value,
+        severity: form.severity.value,
+        hardware_node_id: form.node.value.trim() || undefined,
+        location: { type: "Point", coordinates: [Number(form.lon.value), Number(form.lat.value)] },
+      },
+    });
+    toast(`İş emri oluşturuldu · öncelik ${created.priority_score}`, "success");
+    closeReport();
+    await loadAll();
+    selectOrder(created.id);
+  } catch (error) {
+    const hint = error.status === 403 ? " (Bu sahada sizin tanımladığınız bir bölge yok.)" : "";
+    toast(`${error.status || ""} ${error.message}${hint}`.trim(), "error");
+  } finally {
+    submit.disabled = !canReport();
+  }
+});
+
+map.on("click", (event) => openReport(event.latlng));
+
+let moveTimer;
+map.on("moveend", () => {
+  if (state.role !== "technician") return;
+  clearTimeout(moveTimer);
+  moveTimer = setTimeout(async () => {
+    try {
+      await loadOrders();
+      renderStats();
+      renderMap();
+      renderList();
+    } catch (error) {
+      toast(`Yakındaki işler yüklenemedi: ${error.message}`, "error");
+    }
+  }, 400);
+});
+
+$("user").value = state.uid;
+$("user").addEventListener("change", (event) => {
+  state.uid = event.target.value;
+  localStorage.setItem("dashboard.uid", state.uid);
+  Object.assign(state, { selectedId: null, fitted: false });
+  closeReport();
+  loadAll();
+});
+
+$("refresh").addEventListener("click", loadAll);
+setInterval(() => { if (document.visibilityState === "visible") loadAll(); }, 30000);
+
+loadAll();
+</script>
+</body>
+</html>

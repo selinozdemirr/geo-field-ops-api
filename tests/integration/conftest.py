@@ -66,12 +66,20 @@ async def api():
             yield session
 
     app.dependency_overrides[get_session] = override_session
+    app.state.test_sessions = sessions
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             yield client
     finally:
         app.dependency_overrides.clear()
+        del app.state.test_sessions
         await engine.dispose()
+
+
+@pytest.fixture
+def db_sessions(api):
+    """Session factory bound to the same test database as `api`."""
+    return app.state.test_sessions
 
 
 async def create_zone(api: AsyncClient, uid: str, site: str, square: list, **extra) -> dict:
