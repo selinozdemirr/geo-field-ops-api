@@ -20,3 +20,10 @@ async def test_dashboard_is_disabled_in_production(client, monkeypatch):
 
 async def test_dashboard_is_not_part_of_the_api_schema(client):
     assert "/" not in (await client.get("/openapi.json")).json()["paths"]
+
+
+async def test_report_form_posts_valve_state_to_incident_ingest(client):
+    html = (await client.get("/")).text
+    assert '<input type="checkbox" name="valve_open"' in html
+    assert 'api("/incidents/ingest"' in html
+    assert "valve_open: form.valve_open.checked" in html  # always a boolean, never omitted

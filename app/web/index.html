@@ -91,29 +91,24 @@
           <div class="grid grid-cols-2 gap-2">
             <label class="block">
               <span class="text-xs text-slate-500">Olay tipi</span>
-              <select name="incident_type" class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5">
+              <select name="event_type" class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5">
                 <option value="PIPE_BURST">Boru patlaması</option>
                 <option value="VALVE_STUCK">Vana sıkışması</option>
                 <option value="LOW_BATTERY">Düşük pil</option>
                 <option value="SENSOR_DRIFT">Sensör sapması</option>
-                <option value="ROUTINE_MAINTENANCE">Rutin bakım</option>
               </select>
             </label>
             <label class="block">
-              <span class="text-xs text-slate-500">Önem</span>
-              <select name="severity" class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5">
-                <option value="CRITICAL">Kritik</option>
-                <option value="HIGH" selected>Yüksek</option>
-                <option value="MEDIUM">Orta</option>
-                <option value="LOW">Düşük</option>
-              </select>
+              <span class="text-xs text-slate-500">Cihaz ID</span>
+              <input name="node" required maxlength="64" placeholder="GZT-N-101"
+                     class="mt-1 w-full rounded-md border border-slate-300 px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-slate-400">
             </label>
           </div>
-          <label class="block">
-            <span class="text-xs text-slate-500">Cihaz ID (isteğe bağlı)</span>
-            <input name="node" maxlength="64" placeholder="N-1"
-                   class="mt-1 w-full rounded-md border border-slate-300 px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-slate-400">
+          <label class="flex cursor-pointer items-center gap-2 rounded-md border border-slate-200 px-2.5 py-2">
+            <input type="checkbox" name="valve_open" class="h-4 w-4 accent-slate-900">
+            <span>Vana açık</span>
           </label>
+          <p id="severity-preview" class="text-xs text-slate-500"></p>
           <div class="grid grid-cols-2 gap-2">
             <label class="block">
               <span class="text-xs text-slate-500">Enlem</span>
@@ -125,7 +120,7 @@
             </label>
           </div>
           <button type="submit" class="w-full rounded-md bg-slate-900 px-3 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50">
-            İş emri oluştur
+            Arıza bildir
           </button>
         </div>
       </form>
@@ -536,6 +531,18 @@ const form = $("report-form");
 
 const canReport = () => REPORTING_ROLES.has(state.role);
 
+// Preview only: mirrors ingest_severity in app/core/triage.py; the server decides.
+function expectedSeverity(eventType, valveOpen) {
+  if (eventType === "PIPE_BURST") return valveOpen ? "CRITICAL" : "HIGH";
+  return eventType === "VALVE_STUCK" ? "HIGH" : "MEDIUM";
+}
+
+function updateSeverityPreview() {
+  const severity = SEVERITY[expectedSeverity(form.event_type.value, form.valve_open.checked)];
+  $("severity-preview").innerHTML =
+    `Beklenen önem: <b style="color:${severity.color}">${severity.label}</b> · sunucu, olay tipi ve vana durumuna göre belirler.`;
+}
+
 // The form opens for every role; users who may not report see why, instead of a silent no-op.
 function updateReportPermission() {
   const warning = $("report-warning");
@@ -549,6 +556,7 @@ function updateReportPermission() {
 
 function openReport(latlng, site) {
   updateReportPermission();
+  updateSeverityPreview();
   form.lat.value = latlng.lat.toFixed(6);
   form.lon.value = latlng.lng.toFixed(6);
   if (site) form.site.value = site;
@@ -565,6 +573,8 @@ function closeReport() {
 }
 
 form.querySelector("[data-close]").addEventListener("click", closeReport);
+form.event_type.addEventListener("change", updateSeverityPreview);
+form.valve_open.addEventListener("change", updateSeverityPreview);
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -572,20 +582,26 @@ form.addEventListener("submit", async (event) => {
   const submit = form.querySelector("[type=submit]");
   submit.disabled = true;
   try {
-    const created = await api("/work-orders", {
+    const result = await api("/incidents/ingest", {
       method: "POST",
       body: {
         external_site_id: form.site.value.trim(),
-        incident_type: form.incident_type.value,
-        severity: form.severity.value,
-        hardware_node_id: form.node.value.trim() || undefined,
-        location: { type: "Point", coordinates: [Number(form.lon.value), Number(form.lat.value)] },
+        hardware_node_id: form.node.value.trim(),
+        event_type: form.event_type.value,
+        valve_open: form.valve_open.checked,
+        latitude: Number(form.lat.value),
+        longitude: Number(form.lon.value),
       },
     });
-    toast(`İş emri oluşturuldu · öncelik ${created.priority_score}`, "success");
+    const order = result.work_order;
+    if (result.created) {
+      toast(`İş emri oluşturuldu · ${SEVERITY[order.severity].label} · öncelik ${order.priority_score}`, "success");
+    } else {
+      toast("Bu cihaz ve olay tipi için açık bir iş emri zaten var; yeni kayıt açılmadı, mevcut iş emri gösteriliyor.");
+    }
     closeReport();
     await loadAll();
-    selectOrder(created.id);
+    if (order) selectOrder(order.id);
   } catch (error) {
     const hint = error.status === 403 ? " (Bu sahada sizin tanımladığınız bir bölge yok.)" : "";
     toast(`${error.status || ""} ${error.message}${hint}`.trim(), "error");
