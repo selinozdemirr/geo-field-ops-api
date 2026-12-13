@@ -44,7 +44,7 @@
         <div id="stat-open" class="text-lg font-semibold tabular-nums">–</div>
       </div>
       <div class="rounded-lg border border-red-200 bg-red-50 px-4 py-1.5">
-        <div class="text-[11px] uppercase tracking-wide text-red-700">Kritik SLA <span class="normal-case">(&lt; 2 sa)</span></div>
+        <div class="text-[11px] uppercase tracking-wide text-red-700" title="Açık ve önem derecesi Kritik olan ya da SLA süresine 4 saatten az kalan iş emirleri">Kritik SLA <span class="normal-case">(Kritik / &lt; 4 sa)</span></div>
         <div id="stat-sla" class="text-lg font-semibold tabular-nums text-red-700">–</div>
       </div>
       <div class="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-1.5">
@@ -149,7 +149,8 @@
 // ---- Constants --------------------------------------------------------------
 const API = "/api/v1";
 const OPEN_STATUSES = new Set(["OPEN", "ASSIGNED", "IN_PROGRESS"]);
-const SLA_WARNING_MS = 2 * 3600 * 1000;
+// Matches the CRITICAL SLA window in app/core/triage.py, so new critical work orders count at once.
+const SLA_WARNING_MS = 4 * 3600 * 1000;
 const REPORTING_ROLES = new Set(["operator", "admin"]);
 const DEFAULT_VIEW = { center: [37.07, 37.38], zoom: 13 };  // Gaziantep demo sites
 
@@ -235,8 +236,10 @@ function slaInfo(order) {
   return { text: `SLA: ${duration(remaining)} kaldı`, tone: "text-slate-500" };
 }
 
+// "Kritik SLA" counter: open work orders that are CRITICAL or have less than 4 hours left.
 function isSlaCritical(order) {
-  return OPEN_STATUSES.has(order.status) && new Date(order.sla_deadline) - Date.now() < SLA_WARNING_MS;
+  if (!OPEN_STATUSES.has(order.status)) return false;
+  return order.severity === "CRITICAL" || new Date(order.sla_deadline) - Date.now() < SLA_WARNING_MS;
 }
 
 const zoneName = (zoneId) => (state.zones.find((z) => z.id === zoneId) || {}).name;

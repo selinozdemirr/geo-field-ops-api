@@ -1,6 +1,10 @@
+from datetime import timedelta
+
 import pytest
 
+from app.core import triage
 from app.core.config import settings
+from app.models import Severity
 
 pytestmark = pytest.mark.anyio
 
@@ -27,3 +31,11 @@ async def test_report_form_posts_valve_state_to_incident_ingest(client):
     assert '<input type="checkbox" name="valve_open"' in html
     assert 'api("/incidents/ingest"' in html
     assert "valve_open: form.valve_open.checked" in html  # always a boolean, never omitted
+
+
+async def test_critical_sla_counter_includes_new_critical_work_orders(client):
+    html = (await client.get("/")).text
+    # The threshold must cover the whole CRITICAL SLA window, so a just-opened CRITICAL order counts.
+    assert "const SLA_WARNING_MS = 4 * 3600 * 1000;" in html
+    assert triage.SLA_WINDOW[Severity.CRITICAL] == timedelta(hours=4)
+    assert 'order.severity === "CRITICAL" ||' in html
