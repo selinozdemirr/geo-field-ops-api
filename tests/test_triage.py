@@ -1,0 +1,63 @@
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from app.core import triage
+from app.models import IncidentType, RoleType, Severity, WorkOrderStatus
+
+S = WorkOrderStatus
+
+
+def test_priority_score_bounds():
+    assert triage.priority_score(IncidentType.PIPE_BURST, Severity.CRITICAL) == 100
+    assert triage.priority_score(IncidentType.ROUTINE_MAINTENANCE, Severity.LOW) == 10
+    scores = [triage.priority_score(i, s) for i in IncidentType for s in Severity]
+    assert all(0 <= score <= 100 for score in scores)
+
+
+def test_sla_deadline_follows_severity():
+    created = datetime(2026, 1, 1, tzinfo=UTC)
+    assert triage.sla_deadline(Severity.CRITICAL, created) == created + timedelta(hours=4)
+    assert triage.sla_deadline(Severity.LOW, created) == created + timedelta(days=7)
+
+
+def test_every_status_has_transition_rules():
+    assert set(triage.ALLOWED_TRANSITIONS) == set(WorkOrderStatus)
+
+
+def test_lifecycle_transitions():
+    assert triage.can_transition(S.OPEN, S.ASSIGNED)
+    assert triage.can_transition(S.RESOLVED, S.VERIFIED)
+    assert not triage.can_transition(S.OPEN, S.RESOLVED)
+    assert not triage.can_transition(S.VERIFIED, S.OPEN)
+
+
+@pytest.mark.parametrize(
+    ("role", "allowed"),
+    [
+        (RoleType.OPERATOR, {(S.RESOLVED, S.VERIFIED)}),
+        (RoleType.TECHNICIAN, {(S.ASSIGNED, S.IN_PROGRESS), (S.IN_PROGRESS, S.RESOLVED)}),
+    ],
+)
+def test_role_transitions(role, allowed):
+    every_transition = {(c, t) for c, targets in triage.ALLOWED_TRANSITIONS.items() for t in targets}
+    assert {pair for pair in every_transition if triage.role_can_transition(role, *pair)} == allowed
+
+
+def test_admin_may_perform_every_valid_transition():
+    for current, targets in triage.ALLOWED_TRANSITIONS.items():
+        assert all(triage.role_can_transition(RoleType.ADMIN, current, target) for target in targets)
+
+
+def test_incident_from_event():
+    assert triage.incident_from_event("PIPE_BURST") == IncidentType.PIPE_BURST
+    assert triage.incident_from_event("SENSOR_DRIFT") == IncidentType.SENSOR_DRIFT
+    assert triage.incident_from_event("reading") is None
+    assert triage.incident_from_event("ROUTINE_MAINTENANCE") is None
+
+
+def test_ingest_severity():
+    assert triage.ingest_severity(IncidentType.PIPE_BURST, valve_open=True) == Severity.CRITICAL
+    assert triage.ingest_severity(IncidentType.PIPE_BURST, valve_open=False) == Severity.HIGH
+    assert triage.ingest_severity(IncidentType.PIPE_BURST, valve_open=None) == Severity.HIGH
+    assert triage.ingest_severity(IncidentType.LOW_BATTERY, valve_open=True) == Severity.MEDIUM
