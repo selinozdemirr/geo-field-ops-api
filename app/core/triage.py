@@ -1,6 +1,8 @@
 """Work order triage rules: severity, priority score, SLA deadline and status transitions."""
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
+from typing import Any
 
 from app.models.user import RoleType
 from app.models.work_order import IncidentType, Severity, WorkOrderStatus
@@ -14,7 +16,9 @@ SEVERITY_WEIGHT: dict[Severity, int] = {
 
 INCIDENT_WEIGHT: dict[IncidentType, int] = {
     IncidentType.PIPE_BURST: 30,
+    IncidentType.OVER_IRRIGATION: 25,
     IncidentType.VALVE_STUCK: 20,
+    IncidentType.IRRIGATION_FAILURE: 20,
     IncidentType.SENSOR_DRIFT: 10,
     IncidentType.LOW_BATTERY: 5,
     IncidentType.ROUTINE_MAINTENANCE: 0,
@@ -61,6 +65,9 @@ INGEST_SEVERITY: dict[IncidentType, Severity] = {
     IncidentType.VALVE_STUCK: Severity.HIGH,
     IncidentType.SENSOR_DRIFT: Severity.MEDIUM,
     IncidentType.LOW_BATTERY: Severity.MEDIUM,
+    # From the zone's moisture thresholds: water keeps flowing into saturated soil, or the crop goes dry.
+    IncidentType.OVER_IRRIGATION: Severity.CRITICAL,
+    IncidentType.IRRIGATION_FAILURE: Severity.HIGH,
 }
 
 
@@ -90,13 +97,38 @@ def incident_from_event(event_type: str) -> IncidentType | None:
     return incident_type if incident_type in INGEST_SEVERITY else None
 
 
-def detect_incident(event_type: str, battery_volts: float | None) -> IncidentType | None:
-    """The incident a reading reports: the one its event_type names, else LOW_BATTERY when the
-    measured voltage is below LOW_BATTERY_VOLTS, else None."""
-    incident_type = incident_from_event(event_type)
-    if incident_type is None and battery_volts is not None and battery_volts < LOW_BATTERY_VOLTS:
+def _threshold(metadata: Mapping[str, Any] | None, key: str) -> float | None:
+    value = (metadata or {}).get(key)
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def detect_incident(
+    event_type: str,
+    battery_volts: float | None,
+    *,
+    moisture: float | None = None,
+    valve_open: bool | None = None,
+    zone_metadata: Mapping[str, Any] | None = None,
+) -> IncidentType | None:
+    """The one incident a reading reports, first match wins:
+
+    1. the incident its event_type names;
+    2. OVER_IRRIGATION: moisture above the zone's max_moisture while the valve is open;
+    3. IRRIGATION_FAILURE: moisture below the zone's min_moisture;
+    4. LOW_BATTERY: battery_volts below LOW_BATTERY_VOLTS.
+    """
+    if (reported := incident_from_event(event_type)) is not None:
+        return reported
+    if moisture is not None:
+        max_moisture = _threshold(zone_metadata, "max_moisture")
+        if max_moisture is not None and moisture > max_moisture and valve_open:
+            return IncidentType.OVER_IRRIGATION
+        min_moisture = _threshold(zone_metadata, "min_moisture")
+        if min_moisture is not None and moisture < min_moisture:
+            return IncidentType.IRRIGATION_FAILURE
+    if battery_volts is not None and battery_volts < LOW_BATTERY_VOLTS:
         return IncidentType.LOW_BATTERY
-    return incident_type
+    return None
 
 
 def ingest_severity(incident_type: IncidentType, valve_open: bool | None) -> Severity:

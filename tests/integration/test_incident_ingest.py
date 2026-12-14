@@ -145,10 +145,10 @@ async def test_reported_incident_takes_precedence_over_low_battery(api, zone):
 
 
 async def test_ingest_is_rate_limited_per_reporter(api, zone, monkeypatch):
-    from app.api.v1 import incidents
+    from app.api import deps
     from app.core.rate_limit import RateLimiter
 
-    monkeypatch.setattr(incidents, "ingest_limiter", RateLimiter(3, window_s=60))
+    monkeypatch.setattr(deps, "ingest_limiter", RateLimiter(3, window_s=60))
     statuses = [(await ingest(api, event_type="reading")).status_code for _ in range(3)]
     assert statuses == [200, 200, 200]
 

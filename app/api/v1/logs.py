@@ -2,7 +2,8 @@ from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Query, status
-from sqlalchemy import insert, select
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.api.deps import OperatorOrAdmin, ensure_site_access, owned_site_ids
 from app.db.session import SessionDep
@@ -20,9 +21,16 @@ async def ingest_logs(
 ) -> TelemetryIngestResult:
     for external_site_id in sorted({item.external_site_id for item in payload}):
         await ensure_site_access(session, principal, external_site_id)
-    await session.execute(insert(TelemetryLog), [item.model_dump() for item in payload])
+    # Readings already stored (same site, node and recorded_at) are skipped: re-sending is safe.
+    inserted = await session.scalars(
+        pg_insert(TelemetryLog)
+        .values([item.model_dump() for item in payload])
+        .on_conflict_do_nothing(index_elements=["external_site_id", "hardware_node_id", "recorded_at"])
+        .returning(TelemetryLog.id)
+    )
+    count = len(inserted.all())
     await session.commit()
-    return TelemetryIngestResult(inserted=len(payload))
+    return TelemetryIngestResult(inserted=count)
 
 
 @router.get("", response_model=list[TelemetryLogRead])

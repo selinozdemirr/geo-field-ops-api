@@ -8,6 +8,8 @@ from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import ColumnElement, Select, exists, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
+from app.core.rate_limit import RateLimiter
 from app.core.security import CurrentUser, bearer_scheme, get_current_user, hash_device_key
 from app.db.session import SessionDep
 from app.models import DeviceKey, RoleType, UserRole, WorkOrder, Zone
@@ -84,6 +86,39 @@ AnyRole = Annotated[Principal, Depends(get_principal)]
 OperatorOrAdmin = Annotated[Principal, Depends(require_roles(RoleType.OPERATOR, RoleType.ADMIN))]
 AdminOnly = Annotated[Principal, Depends(require_roles(RoleType.ADMIN))]
 Reporter = Annotated[Principal | Device, Depends(get_reporter)]
+
+# Shared by incident ingest and telemetry batch, keyed by reporter: "device:<key_prefix>" for a device
+# key, the user's uid otherwise. A batch counts as one request.
+ingest_limiter = RateLimiter(settings.INGEST_RATE_LIMIT_PER_MINUTE, window_s=60)
+
+
+async def rate_limited_reporter(reporter: Reporter) -> Principal | Device:
+    retry_after = ingest_limiter.hit(reporter.uid)
+    if retry_after is not None:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            f"Rate limit of {ingest_limiter.limit} ingest requests per minute exceeded",
+            headers={"Retry-After": str(retry_after)},
+        )
+    return reporter
+
+
+RateLimitedReporter = Annotated[Principal | Device, Depends(rate_limited_reporter)]
+RATE_LIMITED_RESPONSE = {
+    429: {"description": "Too many requests from this device key or user; see the Retry-After header"}
+}
+
+
+async def ensure_can_report(
+    session: AsyncSession, reporter: Principal | Device, sites_and_nodes: set[tuple[str, str]]
+) -> None:
+    """Devices report only for their own site and node; users only for sites they may reach."""
+    if isinstance(reporter, Device):
+        if sites_and_nodes - {(reporter.external_site_id, reporter.hardware_node_id)}:
+            raise forbidden("This device key is not valid for this site and hardware node")
+        return
+    for external_site_id in sorted({site for site, _ in sites_and_nodes}):
+        await ensure_site_access(session, reporter, external_site_id)
 
 
 def owned_site_ids(uid: str) -> Select[tuple[str]]:

@@ -16,7 +16,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.api.v1.incidents import ingest_limiter
+from app.api.deps import ingest_limiter
 from app.db.session import get_session
 from app.main import app
 from app.models import RoleType, UserRole

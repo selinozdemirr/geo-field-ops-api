@@ -1,7 +1,8 @@
+import uuid
 from datetime import datetime
 
 from geoalchemy2 import Geography, WKBElement
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, Identity, Index, SmallInteger, String, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Identity, Index, SmallInteger, String, func
 from sqlalchemy.orm import Mapped, column_property, mapped_column
 
 from app.models.base import Base
@@ -26,6 +27,16 @@ class TelemetryLog(Base):
         Geography(geometry_type="POINT", srid=4326, spatial_index=False)
     )
 
+    # The zone that covers `location` (smallest one of the site), resolved on ingest.
+    zone_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("zones.id", ondelete="SET NULL"))
+
     location_geojson: Mapped[str | None] = column_property(func.ST_AsGeoJSON(location))
 
-    __table_args__ = (Index("ix_telemetry_logs_node_recorded_at", "hardware_node_id", "recorded_at"),)
+    __table_args__ = (
+        Index("ix_telemetry_logs_node_recorded_at", "hardware_node_id", "recorded_at"),
+        Index("ix_telemetry_logs_zone_recorded_at", "zone_id", "recorded_at"),
+        # A node reports one reading per timestamp: re-sent readings (offline sync retries) are skipped.
+        Index(
+            "uq_telemetry_logs_reading", "external_site_id", "hardware_node_id", "recorded_at", unique=True
+        ),
+    )

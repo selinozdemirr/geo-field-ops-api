@@ -32,6 +32,7 @@ class TelemetryLogRead(TelemetryReading):
 
 
 class TelemetryIngestResult(BaseModel):
+    # Readings stored; those already stored (same site, node and recorded_at) are not counted.
     inserted: int
 
 
@@ -47,3 +48,26 @@ class IncidentIngestResult(BaseModel):
     # False when the event is an ordinary reading, or an open work order already covers it.
     created: bool
     work_order: WorkOrderRead | None
+    # True when this exact reading (site, node, recorded_at) was already stored: nothing was done.
+    duplicate: bool = False
+
+
+class TelemetryBatchItem(IncidentIngest):
+    # Buffered readings must carry the time they were taken.
+    recorded_at: AwareDatetime
+
+
+MAX_BATCH_READINGS = 100
+
+
+class TelemetryBatch(BaseModel):
+    readings: list[TelemetryBatchItem] = Field(min_length=1, max_length=MAX_BATCH_READINGS)
+
+
+class TelemetryBatchResult(BaseModel):
+    ingested_count: int = Field(description="Readings stored by this request")
+    duplicate_readings: int = Field(description="Readings already stored (a re-sent batch): skipped")
+    created_work_orders: int = Field(description="Work orders opened")
+    deduplicated_count: int = Field(
+        description="Readings reporting an incident that an open work order already covers: no new work order"
+    )

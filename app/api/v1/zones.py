@@ -4,11 +4,12 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import OperatorOrAdmin, forbidden
+from app.api.deps import OperatorOrAdmin, Principal, forbidden
 from app.db.session import SessionDep
-from app.models import RoleType, UserRole, Zone
-from app.schemas.zone import ZoneCreate, ZoneRead
+from app.models import OPEN_STATUSES, RoleType, TelemetryLog, UserRole, WorkOrder, Zone
+from app.schemas.zone import ZoneCreate, ZoneRead, ZoneReading, ZoneStatus, ZoneUpdate
 
 router = APIRouter(prefix="/zones", tags=["zones"])
 
@@ -38,7 +39,7 @@ async def create_zone(payload: ZoneCreate, session: SessionDep, principal: Opera
         owner_uid=owner_uid,
         name=payload.name,
         geometry=func.ST_SetSRID(func.ST_GeomFromGeoJSON(payload.geometry.model_dump_json()), 4326),
-        metadata_json=payload.metadata_json,
+        metadata_json=payload.metadata_json.to_json(),
     )
     session.add(zone)
     try:
@@ -66,11 +67,53 @@ async def list_zones(
     return [ZoneRead.model_validate(zone) for zone in await session.scalars(stmt)]
 
 
-@router.get("/{zone_id}", response_model=ZoneRead)
-async def get_zone(zone_id: uuid.UUID, session: SessionDep, principal: OperatorOrAdmin) -> ZoneRead:
+async def _get_visible(session: AsyncSession, principal: Principal, zone_id: uuid.UUID) -> Zone:
+    """Admins reach every zone, operators the zones they own."""
     zone = await session.get(Zone, zone_id)
     if zone is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Zone not found")
     if not principal.is_admin and zone.owner_uid != principal.uid:
         raise forbidden("No access to this zone")
+    return zone
+
+
+@router.get("/{zone_id}", response_model=ZoneRead)
+async def get_zone(zone_id: uuid.UUID, session: SessionDep, principal: OperatorOrAdmin) -> ZoneRead:
+    return ZoneRead.model_validate(await _get_visible(session, principal, zone_id))
+
+
+@router.patch("/{zone_id}", response_model=ZoneRead)
+async def update_zone(
+    zone_id: uuid.UUID, payload: ZoneUpdate, session: SessionDep, principal: OperatorOrAdmin
+) -> ZoneRead:
+    """Rename the zone or replace its metadata (e.g. crop, soil and moisture thresholds).
+    `metadata_json` replaces the whole object: send every key to keep."""
+    zone = await _get_visible(session, principal, zone_id)
+    if payload.name is not None:
+        zone.name = payload.name
+    if payload.metadata_json is not None:
+        zone.metadata_json = payload.metadata_json.to_json()
+    await session.commit()
+    await session.refresh(zone)
     return ZoneRead.model_validate(zone)
+
+
+@router.get("/{zone_id}/status", response_model=ZoneStatus)
+async def zone_status(zone_id: uuid.UUID, session: SessionDep, principal: OperatorOrAdmin) -> ZoneStatus:
+    """Everything a parcel card needs in one call: the zone (with its agronomic metadata), the latest
+    reading taken inside it by any node, and how many of its work orders are open."""
+    zone = await _get_visible(session, principal, zone_id)
+    latest = await session.scalar(
+        select(TelemetryLog)
+        .where(TelemetryLog.zone_id == zone.id)
+        .order_by(TelemetryLog.recorded_at.desc(), TelemetryLog.id.desc())
+        .limit(1)
+    )
+    open_work_orders = await session.scalar(
+        select(func.count()).where(WorkOrder.zone_id == zone.id, WorkOrder.status.in_(OPEN_STATUSES))
+    )
+    return ZoneStatus(
+        zone=ZoneRead.model_validate(zone),
+        latest_reading=ZoneReading.model_validate(latest) if latest is not None else None,
+        open_work_orders=open_work_orders,
+    )

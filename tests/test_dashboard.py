@@ -64,3 +64,9 @@ async def test_cards_open_the_work_order_history(client):
     assert 'data-action="history"' in html
     assert 'id="history" ' in html and 'role="dialog"' in html
     assert "/events`" in html
+
+
+async def test_irrigation_incidents_have_labels_and_can_be_reported(client):
+    html = (await client.get("/")).text
+    assert 'IRRIGATION_FAILURE: "Sulama arızası", OVER_IRRIGATION: "Aşırı sulama"' in html
+    assert '<option value="IRRIGATION_FAILURE">' in html and '<option value="OVER_IRRIGATION">' in html

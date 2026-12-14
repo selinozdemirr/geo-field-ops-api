@@ -105,6 +105,8 @@
                 <option value="VALVE_STUCK">Vana sıkışması</option>
                 <option value="LOW_BATTERY">Düşük pil</option>
                 <option value="SENSOR_DRIFT">Sensör sapması</option>
+                <option value="IRRIGATION_FAILURE">Sulama arızası</option>
+                <option value="OVER_IRRIGATION">Aşırı sulama</option>
               </select>
             </label>
             <label class="block">
@@ -192,6 +194,7 @@ const STATUS = {
 const INCIDENT = {
   PIPE_BURST: "Boru patlaması", VALVE_STUCK: "Vana sıkışması", LOW_BATTERY: "Düşük pil",
   SENSOR_DRIFT: "Sensör sapması", ROUTINE_MAINTENANCE: "Rutin bakım",
+  IRRIGATION_FAILURE: "Sulama arızası", OVER_IRRIGATION: "Aşırı sulama",
 };
 const ROLE = {
   admin:      { label: "Admin",     badge: "bg-slate-900 text-white" },
@@ -628,7 +631,8 @@ const canReport = () => REPORTING_ROLES.has(state.role);
 // Preview only: mirrors ingest_severity in app/core/triage.py; the server decides.
 function expectedSeverity(eventType, valveOpen) {
   if (eventType === "PIPE_BURST") return valveOpen ? "CRITICAL" : "HIGH";
-  return eventType === "VALVE_STUCK" ? "HIGH" : "MEDIUM";
+  if (eventType === "OVER_IRRIGATION") return "CRITICAL";
+  return eventType === "VALVE_STUCK" || eventType === "IRRIGATION_FAILURE" ? "HIGH" : "MEDIUM";
 }
 
 function updateSeverityPreview() {

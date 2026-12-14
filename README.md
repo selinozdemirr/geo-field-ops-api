@@ -1,6 +1,10 @@
 # geo-field-ops-api
 
-Sahadaki arıza, bakım ve iş emirlerini coğrafi olarak yöneten bir backend servisi. Saha cihazlarından gelen telemetriyi iş emirlerine dönüştürür, bu iş emirlerini doğru bölgeye ve doğru ekibe yönlendirir ve SLA süreleriyle takip eder.
+Sahadaki arıza, bakım ve iş emirlerini coğrafi olarak yöneten bağımsız bir backend mikroservisi. Saha cihazlarından gelen telemetriyi iş emirlerine dönüştürür, bu iş emirlerini doğru bölgeye ve doğru ekibe yönlendirir ve SLA süreleriyle takip eder.
+
+Akıllı sulama ve hassas tarım sistemlerine bir HTTP API olarak eklenir: parsellerin ürün, toprak ve nem eşiklerini bilir; sensör ölçümlerinden sulama arızasını ve aşırı sulamayı kendisi tespit eder; bağlantısı kesik kalan sahalardan biriken ölçümleri toplu ve tekrar gönderime dayanıklı biçimde alır.
+
+![Saha Operasyon Paneli](docs/dashboard.png)
 
 **Teknolojiler:** FastAPI · async SQLAlchemy 2 · PostgreSQL + PostGIS · Alembic · Firebase Authentication · pytest · Ruff · Docker · GitHub Actions
 
@@ -38,7 +42,7 @@ flowchart LR
     subgraph API["FastAPI (/api/v1)"]
         AUTH["security.py<br/>token → UID"] --> RBAC["deps.py<br/>UID → rol + saha erişimi"]
         DEV["deps.py<br/>anahtar hash'i → saha + cihaz"]
-        RBAC --> R["Router'lar<br/>zones · work-orders · incidents · logs · devices · users · stats"]
+        RBAC --> R["Router'lar<br/>zones · work-orders · incidents · telemetry · logs · devices · users · stats"]
         DEV --> R
         R --> TRI["triage.py<br/>önem · öncelik · SLA · durum geçişleri"]
         R --> SVC["services/work_orders.py<br/>bölge çözümleme · tekrarlara karşı güvenli açma · geçmiş"]
@@ -46,9 +50,9 @@ flowchart LR
 
     subgraph DB["PostgreSQL + PostGIS"]
         UR[(user_roles<br/>PK: firebase_uid<br/>son konum: geography POINT)]
-        Z[(zones<br/>geometry 4326 · GiST)]
+        Z[(zones<br/>geometry 4326 · GiST<br/>nem eşikleri: JSONB + CHECK)]
         WO[(work_orders<br/>geography POINT · GiST<br/>partial unique index)]
-        TL[(telemetry_logs<br/>geography POINT)]
+        TL[(telemetry_logs<br/>geography POINT · zone_id<br/>unique: saha + cihaz + zaman)]
         DK[(device_keys<br/>SHA-256 hash)]
         EV[(work_order_events<br/>yalnızca ekleme)]
     end
@@ -142,9 +146,9 @@ Kurallar `app/core/triage.py` içinde saf fonksiyonlar olarak tanımlıdır ve v
 
 **Öncelik puanı (0–100)** = önem ağırlığı + olay tipi ağırlığı. Olay tipi ağırlıkları:
 
-| PIPE_BURST | VALVE_STUCK | SENSOR_DRIFT | LOW_BATTERY | ROUTINE_MAINTENANCE |
-|---|---|---|---|---|
-| 30 | 20 | 10 | 5 | 0 |
+| PIPE_BURST | OVER_IRRIGATION | VALVE_STUCK | IRRIGATION_FAILURE | SENSOR_DRIFT | LOW_BATTERY | ROUTINE_MAINTENANCE |
+|---|---|---|---|---|---|---|
+| 30 | 25 | 20 | 20 | 10 | 5 | 0 |
 
 Telemetriden otomatik açılan iş emirlerinde önem derecesi ölçümden türetilir:
 
@@ -154,12 +158,38 @@ Telemetriden otomatik açılan iş emirlerinde önem derecesi ölçümden türet
 | PIPE_BURST | vana kapalı veya bilinmiyor | HIGH |
 | VALVE_STUCK | – | HIGH |
 | LOW_BATTERY, SENSOR_DRIFT | – | MEDIUM |
-| Herhangi bir ölçüm (ör. `"reading"`) | `battery_volts < 3.3` | LOW_BATTERY, MEDIUM |
+| Herhangi bir ölçüm (ör. `"reading"`) | `moisture > max_moisture` ve `valve_open = true` | OVER_IRRIGATION, **CRITICAL** → öncelik 95 |
+| Herhangi bir ölçüm | `moisture < min_moisture` | IRRIGATION_FAILURE, HIGH → öncelik 70 |
+| Herhangi bir ölçüm | `battery_volts < 3.3` | LOW_BATTERY, MEDIUM |
 
-**Eşik değerle arıza tespiti:** Cihaz `event_type` alanında arıza bildirmese bile, ölçülen pil gerilimi 3,3 V'un altındaysa sunucu kendisi bir LOW_BATTERY iş emri açar.
-- Bu iş emri de aynı tekrar önleme kuralına tabidir: aynı cihaz için açık bir LOW_BATTERY iş emri varsa yenisi açılmaz, mevcut olan `created: false` ile döner.
-- Bölge, diğer arızalarda olduğu gibi `ST_Covers` ile otomatik eşleştirilir.
-- Ölçüm aynı anda başka bir arıza da bildiriyorsa (örneğin `PIPE_BURST`), iş emri bildirilen arıza için açılır. Düşük pil, cihazın arıza bildirmeyen bir sonraki ölçümünde yakalanır.
+Bir ölçüm en fazla bir iş emri tetikler. Kurallar şu sırayla denenir ve ilk eşleşen kazanır:
+
+1. `event_type` alanında bildirilen arıza
+2. Aşırı sulama
+3. Sulama arızası
+4. Düşük pil
+
+Her iş emri aynı tekrar önleme kuralına tabidir: aynı saha, cihaz ve arıza tipi için açık bir iş emri varsa yenisi açılmaz.
+
+### Parsel eşikleriyle sulama triyajı
+
+Her bölge `metadata_json` alanında tarım bilgisi taşıyabilir. Bilinen anahtarlar doğrulanır, diğer anahtarlar olduğu gibi saklanır:
+
+| Anahtar | Tip | Anlamı |
+|---|---|---|
+| `crop_type` | metin (≤ 64) | Ürün, ör. `pistachio` |
+| `soil_type` | metin (≤ 64) | Toprak tipi, ör. `clay-loam` |
+| `min_moisture` | 0–100 (%) | Bunun altındaki toprak nemi sulama arızasıdır |
+| `max_moisture` | 0–100 (%) | Vana açıkken bunun üstündeki nem aşırı sulamadır |
+
+- **Eşleştirme:** Ingest, ölçümün konumunu kapsayan en küçük bölgeyi `ST_Covers` ile bulur ve o bölgenin eşiklerini kullanır. Eşik tanımlı değilse ya da ölçüm hiçbir bölgenin içinde değilse nem kontrolü yapılmaz.
+- **Aşırı sulama yalnızca vana açıkken:** Vana kapalıyken (ör. yağmurdan sonra) yüksek nem iş emri açmaz.
+- **Sınır değerler:** Eşik değerinin kendisi normal sayılır: `min_moisture = 25` iken 25 normaldir, 24,9 arızadır.
+- **İki katmanlı doğrulama:** API, `min_moisture < max_moisture` ve 0–100 aralığını doğrular (`422`). Aynı kural veritabanında `ck_zones_moisture_thresholds` CHECK constraint'i olarak da vardır; API dışından yazılan geçersiz eşik reddedilir.
+- **Güncelleme:** `PATCH /api/v1/zones/{id}` ile bölgenin adı ve metadata'sı güncellenir. `metadata_json` nesnenin tamamını değiştirir; korunacak anahtarlar da gönderilmelidir. Yeni eşikler bir sonraki ölçümden itibaren geçerlidir.
+
+**Pil eşiği:** Cihaz `event_type` alanında arıza bildirmese bile, ölçülen pil gerilimi 3,3 V'un altındaysa sunucu kendisi bir LOW_BATTERY iş emri açar.
+- Ölçüm aynı anda başka bir arıza da gösteriyorsa, iş emri o arıza için açılır. Düşük pil, cihazın başka arıza göstermeyen bir sonraki ölçümünde yakalanır.
 - Eşik 3,3 V'un kendisini kapsamaz: tam 3,3 V'luk bir ölçüm yalnızca loglanır.
 
 ### İş emri yaşam döngüsü
@@ -188,7 +218,8 @@ Bir operatörün **sahaları**, `owner_uid` değeri kendisi olan bir bölgesinin
 | Teknisyen atama ve en yakın teknisyen önerisi | – | – | ✓ |
 | Kendi konumunu bildirme | – | ✓ | ✓ (test için) |
 | Durum geçişi | RESOLVED → VERIFIED | Kendi işinde ASSIGNED → IN_PROGRESS → RESOLVED | Tüm geçerli geçişler |
-| Telemetri ve arıza bildirimi | Kendi sahaları | – | Tümü |
+| Bölge güncelleme ve parsel durum özeti | Kendi bölgeleri | – | Tümü |
+| Telemetri ve arıza bildirimi (tekli ve toplu) | Kendi sahaları | – | Tümü |
 | Cihaz anahtarı üretme / iptal | Kendi sahaları | – | Tümü |
 | İş emri geçmişi | Görebildiği iş emirleri | Görebildiği iş emirleri | Tümü |
 | SLA ve operasyon istatistikleri (`/stats`) | Kendi sahaları | Kendisine atananlar | Tümü |
@@ -222,20 +253,51 @@ Saha cihazları kullanıcı hesabı yerine kendilerine verilen bir API anahtarı
 
 - **Anahtar üretme:** Admin ya da sahanın sahibi operatör, `POST /api/v1/devices/keys` ile bir saha ve cihaz (`external_site_id` + `hardware_node_id`) için anahtar üretir. Ham anahtar (`dk_<önek>_<gizli kısım>`) **yalnızca bu yanıtta** döner.
 - **Saklama:** Veritabanında yalnızca anahtarın SHA-256 hash'i ve listelerde anahtarı ayırt etmeye yarayan herkese açık öneki (`dk_0e1c680f`) tutulur. Ham anahtar kaybolursa yenisi üretilir.
-- **Kullanım:** Cihaz `POST /api/v1/incidents/ingest` isteğine `X-Device-Key` header'ını ekler. Anahtar yalnızca tanımlandığı saha ve cihaz için geçerlidir; başka bir saha ya da cihaz adına gönderilen bildirim `403` alır. Geçersiz ya da iptal edilmiş anahtar `401` alır.
+- **Kullanım:** Cihaz `POST /api/v1/incidents/ingest` ve `POST /api/v1/telemetry/batch` isteklerine `X-Device-Key` header'ını ekler. Anahtar yalnızca tanımlandığı saha ve cihaz için geçerlidir; başka bir saha ya da cihaz adına gönderilen bildirim `403` alır. Geçersiz ya da iptal edilmiş anahtar `401` alır.
 - **İptal:** `DELETE /api/v1/devices/keys/{id}` anahtarı pasifleştirir (`is_active = false`). Kayıt izlenebilirlik için silinmez.
 - **İz:** Cihazın açtığı iş emirlerinde `reported_by_uid` değeri `device:<önek>` olur; hangi anahtarla açıldığı görülür.
 - Operatör ve admin, elle bildirim ve test için kullanıcı kimliğiyle de ingest yapabilir. Teknisyen ingest yapamaz.
 
 ### Ingest hız sınırı
 
-`POST /api/v1/incidents/ingest`, her bildirim kaynağı için dakikada en fazla **60 istek** kabul eder. Ayar `INGEST_RATE_LIMIT_PER_MINUTE` ile değiştirilebilir.
+`POST /api/v1/incidents/ingest` ve `POST /api/v1/telemetry/batch`, her bildirim kaynağı için birlikte dakikada en fazla **60 istek** kabul eder. Bir toplu istek, içindeki ölçüm sayısından bağımsız olarak tek istek sayılır. Ayar `INGEST_RATE_LIMIT_PER_MINUTE` ile değiştirilebilir.
 - **Kaynak:** Cihaz anahtarıyla gelen istekler anahtar başına (`device:<önek>`), kullanıcı istekleri UID başına sayılır. Bir cihazın aşırı istek göndermesi diğer cihazları etkilemez.
 - **Aşım:** Sınırı aşan istek `429 Too Many Requests` alır. `Retry-After` header'ı kaç saniye sonra yeniden denenebileceğini söyler. Reddedilen istek hiçbir şey yazmaz ve sayaca eklenmez.
 - **Yöntem:** Kayan pencere kullanılır: son 60 saniyedeki istekler sayılır, dakika başında sıfırlanan bir sayaç kullanılmaz.
 - **Sınırlar:**
   - Sayaç kimlik doğrulamadan sonra çalışır; geçersiz anahtarla gelen istekler `401` alır ve sayılmaz.
   - Sayaç sunucu sürecinin belleğindedir. Birden fazla worker ya da replika çalışırsa her biri ayrı sayar, yani gerçek sınır sayılarıyla çarpılır. Bu durumda sayaç, tüm süreçlerin paylaştığı bir depoya taşınmalıdır.
+
+### Çevrimdışı toplu telemetri (`/telemetry/batch`)
+
+Kırsal sahalardaki gateway'ler bağlantı yokken ölçümleri biriktirir, bağlantı gelince `POST /api/v1/telemetry/batch` ile tek istekte en fazla **100 ölçüm** gönderir.
+
+- **Aynı kurallar:** Her ölçüm tekli ingest ile aynı kurallardan geçer: bölge eşleştirme, nem ve pil eşikleri, açık iş emri varsa yenisini açmama.
+- **Sıra ve tutarlılık:** Ölçümler istekteki sıraya değil `recorded_at` zamanına göre, en eskiden başlayarak işlenir. Paketin tamamı tek transaction'dır: ya hepsi yazılır ya hiçbiri.
+- **Zaman damgası zorunlu:** Biriktirilmiş ölçüm, alındığı zamanı (`recorded_at`) taşımak zorundadır. Yoksa istek `422` alır.
+- **Yetki:** Cihaz anahtarı yalnızca kendi saha ve cihazı için gönderebilir. Pakette tek bir yabancı ölçüm bile varsa paketin tamamı `403` alır. Kullanıcılar yalnızca kendi sahaları için gönderebilir.
+- **Tekrar gönderime dayanıklılık:** Gateway yanıtı alamayıp paketi yeniden gönderebilir. Aynı saha, cihaz ve `recorded_at` değerine sahip bir ölçüm, `uq_telemetry_logs_reading` unique index'i sayesinde ikinci kez yazılmaz.
+  - Daha önce kaydedilmiş bir ölçüm tamamen atlanır ve yeniden işlenmez. Böylece eski bir ölçümün yeniden gönderilmesi, arada çözülmüş bir arızayı yeniden açmaz.
+  - Aynı kural tekli ingest'te (`duplicate: true`) ve `POST /api/v1/logs`'ta da geçerlidir.
+
+Yanıt bir özettir:
+
+| Alan | Anlamı |
+|---|---|
+| `ingested_count` | Bu istekte kaydedilen ölçümler |
+| `duplicate_readings` | Daha önce kaydedildiği için atlanan ölçümler |
+| `created_work_orders` | Açılan yeni iş emirleri |
+| `deduplicated_count` | Arıza gösteren ama zaten açık bir iş emrine denk geldiği için yeni iş emri açmayan ölçümler |
+
+### Parsel durum özeti (`/zones/{id}/status`)
+
+`GET /api/v1/zones/{zone_id}/status`, mobil ya da web istemcideki bir parsel kartını tek çağrıyla besler:
+
+- Bölgenin kendisi: ad, geometri ve tarım bilgisi
+- Bölgenin içinde, herhangi bir cihazdan alınmış en son ölçüm: `hardware_node_id`, `moisture`, `battery_volts`, `valve_open`, `recorded_at`
+- Bölgedeki açık (OPEN, ASSIGNED, IN_PROGRESS) iş emri sayısı
+
+Ölçümler, ingest sırasında bölgeye bağlanır (`telemetry_logs.zone_id`). Bu yüzden son ölçüm, her istekte geometri sorgusu yapılmadan bir indeksle bulunur. "En son" ölçüm, varış sırasına göre değil `recorded_at` zamanına göre belirlenir; gecikmeli gelen eski bir ölçüm karttaki değeri değiştirmez.
 
 ### Değişiklik geçmişi
 
@@ -295,9 +357,9 @@ Uygulamanın logları (`app.*`) stdout'a satır başına bir JSON nesnesi olarak
 | Tablo | Temel alanlar |
 |---|---|
 | `user_roles` | `firebase_uid` (PK), `email` (unique), `full_name`, `role` (operator · technician · admin), `location` (geography POINT, son bilinen konum), `location_updated_at` |
-| `zones` | `id`, `external_site_id`, `owner_uid`, `name`, `geometry`, `metadata_json` (JSONB) |
+| `zones` | `id`, `external_site_id`, `owner_uid`, `name`, `geometry`, `metadata_json` (JSONB; `crop_type`, `soil_type`, `min_moisture`, `max_moisture` ve serbest anahtarlar) |
 | `work_orders` | `id`, `external_site_id`, `zone_id` (FK), `hardware_node_id`, `reported_by_uid`, `assigned_tech_uid` (FK), `incident_type`, `severity`, `status`, `location`, `priority_score`, `sla_deadline`, `created_at`, `resolved_at` |
-| `telemetry_logs` | `id`, `external_site_id`, `hardware_node_id`, `event_type`, `moisture`, `battery_volts`, `rssi`, `valve_open`, `location`, `recorded_at` |
+| `telemetry_logs` | `id`, `external_site_id`, `hardware_node_id`, `event_type`, `moisture`, `battery_volts`, `rssi`, `valve_open`, `location`, `zone_id` (FK), `recorded_at`; (saha, cihaz, `recorded_at`) unique |
 | `device_keys` | `id`, `external_site_id`, `hardware_node_id`, `key_prefix`, `key_hash` (SHA-256, unique), `is_active`, `created_at` |
 | `work_order_events` | `id`, `work_order_id` (FK, cascade), `event_type`, `actor_uid`, `from_status`, `to_status`, `assigned_tech_uid`, `created_at` |
 
@@ -366,12 +428,16 @@ curl -X PUT localhost:8000/api/v1/users/op-1 -H 'X-Dev-User-Uid: <firebase-uid>'
 
 Gaziantep'te şunları yükler:
 
-- İki bölge (`GZT-01` sahası): Kuzey Sulama Parseli ve Güney Pompa Bölgesi
+- İki bölge (`GZT-01` sahası): Kuzey Sulama Parseli (Antep fıstığı, killi-tınlı toprak, nem eşikleri %25–45) ve Güney Pompa Bölgesi
+- Her bölgede, eşiklerin içinde kalan güncel bir ölçüm
 - `admin-1`, `op-1`, `tech-1` ve `tech-2` kullanıcıları
 - Teknisyen konumları: `tech-1` kuzey parselin yanında, `tech-2` pompa bölgesinde. Böylece her bölgedeki iş için farklı bir teknisyen en yakın çıkar.
 - Farklı öncelik ve durumlarda altı iş emri ve bu durumlara giden değişiklik geçmişi
 
-Script tekrar çalıştırılabilir: kullanıcılar ve teknisyen konumları güncellenir; demo sahası zaten varsa yeni bölge ya da iş emri eklenmez.
+Script tekrar çalıştırılabilir:
+- Kullanıcılar ve teknisyen konumları güncellenir.
+- Demo sahası zaten varsa yeni bölge ya da iş emri eklenmez.
+- Nem eşiği olmayan demo bölgesine demo tarım bilgisi yazılır; hiç ölçümü olmayan demo bölgesine bir ölçüm eklenir.
 
 ```bash
 python -m scripts.seed_demo
@@ -397,9 +463,9 @@ Yerelde veritabanı ve API'yi birlikte çalıştırmak için `docker compose up 
 
 ```bash
 ruff check .                         # linter (kurallar pyproject.toml'da)
-pytest                               # 54 birim testi; veritabanı gerektirmez
+pytest                               # 71 birim testi; veritabanı gerektirmez
 
-# Tüm paket (97 test), gerçek PostGIS üzerinde:
+# Tüm paket (148 test), gerçek PostGIS üzerinde:
 TEST_DATABASE_URL=postgresql+asyncpg://<kullanıcı>@localhost:5432/geo_field_ops_test pytest
 ```
 
@@ -416,6 +482,9 @@ TEST_DATABASE_URL=postgresql+asyncpg://<kullanıcı>@localhost:5432/geo_field_op
   - Düşük pil eşiğiyle iş emri açılması ve tekrarında yenisinin açılmaması
   - Ingest hız sınırı (`429`, `Retry-After`, kaynak başına ayrı sayaç)
   - `/stats` sayaçlarının rol kapsamı, SLA uyum yüzdesi ve liste endpoint'iyle tutarlılığı
+  - Parsel nem eşikleri: sulama arızası ve aşırı sulama iş emirleri, sınır değerler, vana kapalıyken yüksek nem, eşiklerin güncellenmesi, veritabanı CHECK constraint'i
+  - Toplu telemetri: özet sayaçlar, yeniden gönderilen paket, çözülmüş arızanın eski ölçümle yeniden açılmaması, en eskiden başlayan işleme, cihaz kapsamı, 100 ölçüm sınırı, ortak hız sınırı
+  - Parsel durum özeti ve `0005` migration'ı (eski ölçümlerin bölgeye bağlanması, mükerrer ölçümlerin silinmesi, yeni olay tiplerinin geri alınması)
 - Birim testleri şunları kapsar:
   - Firebase token doğrulaması (`verify_id_token` mock'lanarak: geçerli, süresi dolmuş, geçersiz, anahtar sunucusuna ulaşılamıyor)
   - `/health`'in `503` senaryoları
@@ -483,7 +552,7 @@ curl -i -X POST localhost:8000/api/v1/incidents/ingest -H 'X-Device-Key: dk_0e1c
 }
 ```
 
-Aynı istek tekrar gönderilirse (yeniden deneme ya da cihazın sonraki sinyali) ölçüm yine loglanır ama yeni iş emri açılmaz. Yanıt `200 OK` olur ve mevcut iş emri döner:
+Aynı istek tekrar gönderilirse (yeniden deneme ya da cihazın sonraki sinyali) ölçüm yine loglanır ama yeni iş emri açılmaz. Ölçüm burada `recorded_at` taşımadığı için sunucu zamanıyla kaydedilir; aynı `recorded_at` ile tekrar gönderilen bir ölçüm ise ikinci kez yazılmaz ve yanıt `duplicate: true` olur. Yanıt `200 OK` olur ve mevcut iş emri döner:
 
 ```json
 {"telemetry_log_id": 2, "created": false, "work_order": {"id": "6f1c…", "status": "OPEN", "…": "…"}}
@@ -542,6 +611,49 @@ curl localhost:8000/api/v1/work-orders/<id>/recommended-technicians -H 'X-Dev-Us
 ]
 ```
 
+**Parsele ürün ve nem eşiklerini tanımlama:**
+
+```bash
+curl -X PATCH localhost:8000/api/v1/zones/<zone-id> -H 'X-Dev-User-Uid: op-1' -H 'Content-Type: application/json' -d '{
+  "metadata_json": {"crop_type": "pistachio", "soil_type": "clay-loam", "min_moisture": 25, "max_moisture": 45}
+}'
+```
+
+Bu parselde vana açıkken %52 nem ölçen bir cihaz OVER_IRRIGATION (CRITICAL, öncelik 95), %18 nem ölçen bir cihaz IRRIGATION_FAILURE (HIGH, öncelik 70) iş emri açar.
+
+**Gateway biriken ölçümleri toplu gönderir:**
+
+```bash
+curl -X POST localhost:8000/api/v1/telemetry/batch -H 'X-Device-Key: dk_0e1c680f_RuYy…' -H 'Content-Type: application/json' -d '{
+  "readings": [
+    {"external_site_id": "SITE-1", "hardware_node_id": "N-1", "latitude": 41.0, "longitude": 29.0,
+     "event_type": "reading", "moisture": 20.0, "valve_open": false, "recorded_at": "2026-12-14T05:05:00Z"},
+    {"external_site_id": "SITE-1", "hardware_node_id": "N-1", "latitude": 41.0, "longitude": 29.0,
+     "event_type": "reading", "moisture": 19.0, "valve_open": false, "recorded_at": "2026-12-14T05:10:00Z"}
+  ]
+}'
+```
+
+```json
+{"ingested_count": 2, "duplicate_readings": 0, "created_work_orders": 1, "deduplicated_count": 1}
+```
+
+Aynı paket tekrar gönderilirse hiçbir şey yazılmaz: `{"ingested_count": 0, "duplicate_readings": 2, "created_work_orders": 0, "deduplicated_count": 0}`.
+
+**Parsel kartı:**
+
+```bash
+curl localhost:8000/api/v1/zones/<zone-id>/status -H 'X-Dev-User-Uid: op-1'
+```
+
+```json
+{
+  "zone": {"id": "…", "name": "Kuzey Sulama Parseli", "metadata_json": {"crop_type": "pistachio", "min_moisture": 25, "max_moisture": 45, "…": "…"}, "…": "…"},
+  "latest_reading": {"hardware_node_id": "N-1", "moisture": 19.0, "battery_volts": null, "valve_open": false, "recorded_at": "2026-12-14T05:10:00Z"},
+  "open_work_orders": 1
+}
+```
+
 **Operasyon ve SLA sayaçları (`/stats`):**
 
 ```bash
@@ -581,12 +693,13 @@ app/
   core/rate_limit.py       Bellek içi kayan pencereli hız sınırlayıcı (ingest)
   core/logging.py          JSON log formatı, istek kimliği
   api/deps.py              Rol ve cihaz anahtarı çözümleme, saha erişim kontrolleri
-  api/v1/                  users · zones · work_orders · incidents · logs · devices · stats
+  api/v1/                  users · zones · work_orders · incidents · telemetry · logs · devices · stats
   services/work_orders.py  Bölge çözümleme, tekrarlara karşı güvenli iş emri açma, değişiklik geçmişi
+  services/telemetry.py    Tek bir ölçümün ingest akışı (tekli ve toplu ingest ortak kullanır)
   models/  schemas/        SQLAlchemy modelleri, Pydantic v2 şemaları (GeoJSON)
   db/session.py            Async engine ve session dependency
 migrations/                Alembic (async); 0001 şema, 0002 tekrar önleme indeksi, 0003 cihaz anahtarları ve geçmiş,
-                           0004 kullanıcı konumu
+                           0004 kullanıcı konumu, 0005 sulama olayları, nem eşikleri, telemetri bölgesi ve tekilliği
 scripts/seed_demo.py       Demo verisi (Gaziantep)
 tests/                     Birim testleri; tests/integration → PostGIS gerektirir
 Dockerfile                 Üretim imajı (yalnızca çalışma zamanı bağımlılıkları, root olmayan kullanıcı)
@@ -594,6 +707,8 @@ docker-compose.yml         PostGIS (db) ve isteğe bağlı API (api) servisleri
 .github/workflows/ci.yml   PostGIS servisiyle migration + test; imaj derleme ve /health kontrolü
 requirements.txt           Çalışma zamanı bağımlılıkları; requirements-dev.txt test araçlarını ve ruff'ı ekler
 pyproject.toml             pytest ve ruff ayarları
+docs/dashboard.png         Kontrol paneli ekran görüntüsü
+LICENSE                    MIT lisansı
 ```
 
 **Migration iş akışı:**
@@ -607,3 +722,13 @@ alembic check                       # modeller ile migration'lar arasında fark 
 `0002` migration'ı, aynı saha, cihaz ve arıza tipi için birden fazla açık iş emri bulunan bir veritabanında başarısız olur. Böyle bir durumda önce mükerrer kayıtları kapatın.
 
 `0003` migration'ı mevcut her iş emri için, `created_at` zamanıyla ve `reported_by_uid` adına bir `CREATED` olayı ekler. Migration'dan önceki atama ve durum değişiklikleri bilinmediği için geçmişe eklenmez.
+
+`0005` migration'ı için:
+- Bir bölgede geçersiz nem eşiği varsa (ör. `min_moisture ≥ max_moisture`) eklenen CHECK constraint yüzünden başarısız olur; önce o bölgenin `metadata_json` alanını düzeltin.
+- Mevcut ölçümleri, konumlarını kapsayan en küçük bölgeye bağlar.
+- Aynı saha, cihaz ve `recorded_at` değerine sahip mükerrer ölçümlerden yalnızca ilkini tutar.
+- Geri alınırken (`downgrade`) PostgreSQL enum değerlerini silemediği için `incident_type` tipi yeniden oluşturulur. IRRIGATION_FAILURE ve OVER_IRRIGATION tipindeki iş emirleri ve geçmişleri silinir.
+
+## Lisans
+
+[MIT](LICENSE) © 2026 Selin Özdemir

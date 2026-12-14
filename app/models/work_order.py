@@ -15,6 +15,8 @@ class IncidentType(StrEnum):
     LOW_BATTERY = "LOW_BATTERY"
     SENSOR_DRIFT = "SENSOR_DRIFT"
     ROUTINE_MAINTENANCE = "ROUTINE_MAINTENANCE"
+    IRRIGATION_FAILURE = "IRRIGATION_FAILURE"  # soil moisture below the zone's minimum
+    OVER_IRRIGATION = "OVER_IRRIGATION"  # soil moisture above the zone's maximum while the valve is open
 
 
 class Severity(StrEnum):

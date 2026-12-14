@@ -78,3 +78,47 @@ def test_ingest_severity():
 def test_detect_incident_uses_the_battery_threshold(event_type, battery_volts, expected):
     assert triage.LOW_BATTERY_VOLTS == 3.3
     assert triage.detect_incident(event_type, battery_volts) == expected
+
+
+ZONE = {"crop_type": "pistachio", "min_moisture": 25, "max_moisture": 45}
+
+
+@pytest.mark.parametrize(
+    ("moisture", "valve_open", "battery_volts", "zone", "expected"),
+    [
+        (24.9, False, 3.8, ZONE, IncidentType.IRRIGATION_FAILURE),
+        (25.0, False, 3.8, ZONE, None),  # at the minimum: fine
+        (45.1, True, 3.8, ZONE, IncidentType.OVER_IRRIGATION),
+        (45.0, True, 3.8, ZONE, None),  # at the maximum: fine
+        (60.0, False, 3.8, ZONE, None),  # wet with the valve closed (rain): no incident
+        (60.0, None, 3.8, ZONE, None),
+        (10.0, True, 3.8, None, None),  # no zone, no thresholds
+        (10.0, True, 3.8, {"crop_type": "pistachio"}, None),
+        (10.0, True, 3.8, {"max_moisture": 45}, None),  # only the bound that is set applies
+        (None, True, 3.8, ZONE, None),  # no moisture measured
+        (10.0, False, 3.0, ZONE, IncidentType.IRRIGATION_FAILURE),  # thresholds before low battery
+        (35.0, False, 3.0, ZONE, IncidentType.LOW_BATTERY),
+        (10.0, False, 3.8, {"min_moisture": True}, None),  # not a number: ignored
+    ],
+)
+def test_zone_moisture_thresholds(moisture, valve_open, battery_volts, zone, expected):
+    assert (
+        triage.detect_incident(
+            "reading", battery_volts, moisture=moisture, valve_open=valve_open, zone_metadata=zone
+        )
+        == expected
+    )
+
+
+def test_reported_incident_wins_over_zone_thresholds():
+    incident = triage.detect_incident("VALVE_STUCK", 3.0, moisture=90, valve_open=True, zone_metadata=ZONE)
+    assert incident == IncidentType.VALVE_STUCK
+
+
+def test_irrigation_incident_severity_and_priority():
+    assert triage.ingest_severity(IncidentType.OVER_IRRIGATION, True) == Severity.CRITICAL
+    assert triage.ingest_severity(IncidentType.IRRIGATION_FAILURE, False) == Severity.HIGH
+    assert triage.priority_score(IncidentType.OVER_IRRIGATION, Severity.CRITICAL) == 95
+    assert triage.priority_score(IncidentType.IRRIGATION_FAILURE, Severity.HIGH) == 70
+    # Reported directly by a device, too.
+    assert triage.incident_from_event("OVER_IRRIGATION") == IncidentType.OVER_IRRIGATION

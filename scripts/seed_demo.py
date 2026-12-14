@@ -1,9 +1,10 @@
-"""Load demo data (two zones in Gaziantep and a few work orders) into DATABASE_URL.
+"""Load demo data (two zones in Gaziantep, a few work orders and readings) into DATABASE_URL.
 
     python -m scripts.seed_demo
 
 Safe to re-run: the demo users (and the technicians' locations) are upserted; zones and work
-orders are added only if the demo site has no zones yet.
+orders are added only if the demo site has no zones yet; a demo zone without moisture thresholds
+gets the demo agronomic metadata, and one without readings gets a recent reading.
 """
 
 import asyncio
@@ -18,6 +19,7 @@ from app.models import (
     IncidentType,
     RoleType,
     Severity,
+    TelemetryLog,
     UserRole,
     WorkOrder,
     WorkOrderEvent,
@@ -50,8 +52,25 @@ def _box(west: float, south: float, east: float, north: float) -> dict:
 
 
 ZONES = [
-    ("Kuzey Sulama Parseli", _box(37.360, 37.075, 37.375, 37.085), {"area_type": "irrigation"}),
+    (
+        "Kuzey Sulama Parseli",
+        _box(37.360, 37.075, 37.375, 37.085),
+        {
+            "area_type": "irrigation",
+            "crop_type": "pistachio",
+            "soil_type": "clay-loam",
+            "min_moisture": 25,
+            "max_moisture": 45,
+        },
+    ),
     ("Güney Pompa Bölgesi", _box(37.385, 37.055, 37.400, 37.065), {"area_type": "pump_station"}),
+]
+
+# Latest reading per demo zone: (zone name, node, lon, lat, moisture, battery volts, valve open, minutes ago).
+# Within the parcel's thresholds, so they open no work order.
+READINGS = [
+    ("Kuzey Sulama Parseli", "GZT-N-101", 37.366, 37.080, 31.5, 3.82, False, 12),
+    ("Güney Pompa Bölgesi", "GZT-N-204", 37.392, 37.060, None, 12.4, True, 7),
 ]
 
 # (lon, lat, incident, severity, status, hardware node, hours since reported)
@@ -122,8 +141,9 @@ async def seed(session: AsyncSession) -> dict[str, int]:
     await session.flush()
 
     if await session.scalar(select(func.count()).select_from(Zone).where(Zone.external_site_id == SITE)):
+        readings = await _complete_zones(session)
         await session.commit()
-        return {"users": len(USERS), "zones": 0, "work_orders": 0}
+        return {"users": len(USERS), "zones": 0, "work_orders": 0, "readings": readings}
 
     for name, geometry, metadata in ZONES:
         session.add(
@@ -161,8 +181,51 @@ async def seed(session: AsyncSession) -> dict[str, int]:
         await session.flush()
         session.add_all(_history(work_order))
 
+    readings = await _complete_zones(session)
     await session.commit()
-    return {"users": len(USERS), "zones": len(ZONES), "work_orders": len(WORK_ORDERS)}
+    return {"users": len(USERS), "zones": len(ZONES), "work_orders": len(WORK_ORDERS), "readings": readings}
+
+
+async def _complete_zones(session: AsyncSession) -> int:
+    """Give demo zones their agronomic metadata (unless thresholds are set) and a recent reading
+    (unless they have one). Returns the number of readings added."""
+    zones = {
+        zone.name: zone
+        for zone in await session.scalars(
+            select(Zone).where(Zone.external_site_id == SITE, Zone.name.in_([name for name, _, _ in ZONES]))
+        )
+    }
+    for name, _, metadata in ZONES:
+        zone = zones.get(name)
+        if zone is not None and "min_moisture" not in zone.metadata_json and "max_moisture" not in zone.metadata_json:
+            zone.metadata_json = {**zone.metadata_json, **metadata}
+
+    added = 0
+    now = datetime.now(UTC)
+    for name, node, lon, lat, moisture, battery_volts, valve_open, minutes_ago in READINGS:
+        zone = zones.get(name)
+        has_reading = zone is not None and await session.scalar(
+            select(TelemetryLog.id).where(TelemetryLog.zone_id == zone.id).limit(1)
+        )
+        if zone is None or has_reading:
+            continue
+        session.add(
+            TelemetryLog(
+                external_site_id=SITE,
+                hardware_node_id=node,
+                event_type="reading",
+                moisture=moisture,
+                battery_volts=battery_volts,
+                rssi=-78,
+                valve_open=valve_open,
+                recorded_at=now - timedelta(minutes=minutes_ago),
+                location=WKTElement(point_wkt(lon, lat), srid=4326),
+                zone_id=zone.id,
+            )
+        )
+        added += 1
+    await session.flush()
+    return added
 
 
 async def main() -> None:
@@ -173,7 +236,7 @@ async def main() -> None:
     await engine.dispose()
     print(
         f"Demo data: {result['users']} users upserted, {result['zones']} zones, "
-        f"{result['work_orders']} work orders added."
+        f"{result['work_orders']} work orders, {result['readings']} readings added."
     )
 
 

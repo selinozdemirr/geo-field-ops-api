@@ -21,3 +21,5 @@ docker
 docker-compose.yml
 Dockerfile
 README.md
+docs
+LICENSE

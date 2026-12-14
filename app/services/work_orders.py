@@ -34,11 +34,17 @@ async def resolve_zone_id(
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "zone_id does not exist for this site")
         return zone_id
 
+    zone = await covering_zone(session, external_site_id, point_wkt)
+    return zone.id if zone is not None else None
+
+
+async def covering_zone(session: AsyncSession, external_site_id: str, point_wkt: str) -> Zone | None:
+    """The smallest zone of the site that covers the point (ST_Covers), if any."""
     point = func.ST_GeomFromText(point_wkt, 4326)
     stmt = (
-        select(Zone.id)
+        select(Zone)
         .where(Zone.external_site_id == external_site_id, func.ST_Covers(Zone.geometry, point))
-        .order_by(func.ST_Area(Zone.geometry))
+        .order_by(func.ST_Area(Zone.geometry), Zone.id)
         .limit(1)
     )
     return await session.scalar(stmt)

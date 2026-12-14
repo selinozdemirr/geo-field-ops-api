@@ -13,3 +13,5 @@ target-version = "py311"
 [tool.ruff.lint]
 # pycodestyle, pyflakes, import order, pyupgrade, bugbear, simplify, async pitfalls, ruff's own rules.
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "ASYNC", "RUF"]
+# The dashboard and its tests are in Turkish: the dotless ı is a letter, not a look-alike of i.
+allowed-confusables = ["ı"]

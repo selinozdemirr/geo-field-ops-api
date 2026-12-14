@@ -44,3 +44,15 @@ def test_incident_ingest_validates_coordinates_and_defaults_timestamp():
     assert ingest.recorded_at is None
     with pytest.raises(ValidationError):
         IncidentIngest(**READING, latitude=95.0, longitude=29.0)
+
+
+def test_zone_metadata_validates_agronomic_keys_and_keeps_others():
+    from pydantic import ValidationError
+
+    from app.schemas.zone import ZoneMetadata
+
+    metadata = ZoneMetadata(crop_type="pistachio", min_moisture="25", max_moisture=45, block="K-3", note=None)
+    assert metadata.to_json() == {"crop_type": "pistachio", "min_moisture": 25.0, "max_moisture": 45.0, "block": "K-3"}
+    for bad in ({"min_moisture": 45, "max_moisture": 45}, {"max_moisture": 100.5}, {"soil_type": "s" * 65}):
+        with pytest.raises(ValidationError):
+            ZoneMetadata(**bad)

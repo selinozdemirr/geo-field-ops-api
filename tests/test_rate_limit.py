@@ -1,4 +1,4 @@
-from app.api.v1.incidents import ingest_limiter
+from app.api.deps import ingest_limiter
 from app.core.config import settings
 from app.core.rate_limit import RateLimiter
 
