@@ -7,7 +7,15 @@ from sqlalchemy import Float, Numeric, func, not_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import AdminOnly, AnyRole, OperatorOrAdmin, Principal, ensure_site_access, forbidden, owned_site_ids
+from app.api.deps import (
+    AdminOnly,
+    AnyRole,
+    OperatorOrAdmin,
+    Principal,
+    ensure_site_access,
+    forbidden,
+    work_order_scope,
+)
 from app.core import triage
 from app.db.session import SessionDep
 from app.models import (
@@ -37,9 +45,12 @@ async def _get_visible(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Work order not found")
     if principal.role == RoleType.OPERATOR:
         await ensure_site_access(session, principal, work_order.external_site_id)
-    elif principal.role == RoleType.TECHNICIAN:
-        if work_order.assigned_tech_uid != principal.uid and work_order.status != WorkOrderStatus.OPEN:
-            raise forbidden("This work order is not assigned to you")
+    elif (
+        principal.role == RoleType.TECHNICIAN
+        and work_order.assigned_tech_uid != principal.uid
+        and work_order.status != WorkOrderStatus.OPEN
+    ):
+        raise forbidden("This work order is not assigned to you")
     return work_order
 
 
@@ -97,13 +108,11 @@ async def list_work_orders(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "near_lon and near_lat must be given together")
     nearby = near_lon is not None
 
-    stmt = select(WorkOrder)
-    if principal.role == RoleType.OPERATOR:
-        stmt = stmt.where(WorkOrder.external_site_id.in_(owned_site_ids(principal.uid)))
-    elif principal.role == RoleType.TECHNICIAN:
-        mine = WorkOrder.assigned_tech_uid == principal.uid
-        # Unassigned OPEN work orders are visible only through a nearby search.
-        stmt = stmt.where(or_(mine, WorkOrder.status == WorkOrderStatus.OPEN) if nearby else mine)
+    scope = work_order_scope(principal)
+    if nearby and principal.role == RoleType.TECHNICIAN:
+        # Unassigned OPEN work orders are visible to technicians only through a nearby search.
+        scope = or_(scope, WorkOrder.status == WorkOrderStatus.OPEN)
+    stmt = select(WorkOrder).where(scope)
 
     filters = {
         WorkOrder.external_site_id: external_site_id,

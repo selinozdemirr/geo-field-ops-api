@@ -73,9 +73,15 @@ def _history(work_order: WorkOrder) -> list[WorkOrderEvent]:
     if status != S.OPEN:
         assigned_at = t0 + timedelta(minutes=15)
         events += [
-            WorkOrderEvent(event_type=E.ASSIGNED, actor_uid="admin-1", assigned_tech_uid="tech-1", created_at=assigned_at),
             WorkOrderEvent(
-                event_type=E.STATUS_CHANGED, actor_uid="admin-1", from_status=S.OPEN, to_status=S.ASSIGNED, created_at=assigned_at
+                event_type=E.ASSIGNED, actor_uid="admin-1", assigned_tech_uid="tech-1", created_at=assigned_at
+            ),
+            WorkOrderEvent(
+                event_type=E.STATUS_CHANGED,
+                actor_uid="admin-1",
+                from_status=S.OPEN,
+                to_status=S.ASSIGNED,
+                created_at=assigned_at,
             ),
         ]
     if status in (S.IN_PROGRESS, S.RESOLVED):
@@ -165,7 +171,10 @@ async def main() -> None:
     async with SessionLocal() as session:
         result = await seed(session)
     await engine.dispose()
-    print(f"Demo data: {result['users']} users upserted, {result['zones']} zones, {result['work_orders']} work orders added.")
+    print(
+        f"Demo data: {result['users']} users upserted, {result['zones']} zones, "
+        f"{result['work_orders']} work orders added."
+    )
 
 
 if __name__ == "__main__":

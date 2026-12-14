@@ -4,10 +4,10 @@ import os
 os.environ["ENV"] = "test"
 os.environ.pop("FIREBASE_CREDENTIALS_PATH", None)
 
-import pytest  # noqa: E402
-from httpx import ASGITransport, AsyncClient  # noqa: E402
+import pytest
+from httpx import ASGITransport, AsyncClient
 
-from app.main import app  # noqa: E402
+from app.main import app
 
 
 @pytest.fixture

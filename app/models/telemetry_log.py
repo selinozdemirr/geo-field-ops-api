@@ -22,7 +22,9 @@ class TelemetryLog(Base):
     valve_open: Mapped[bool | None] = mapped_column(Boolean)
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     # Where the reading was taken, when the sender reports it.
-    location: Mapped[WKBElement | None] = mapped_column(Geography(geometry_type="POINT", srid=4326, spatial_index=False))
+    location: Mapped[WKBElement | None] = mapped_column(
+        Geography(geometry_type="POINT", srid=4326, spatial_index=False)
+    )
 
     location_geojson: Mapped[str | None] = column_property(func.ST_AsGeoJSON(location))
 

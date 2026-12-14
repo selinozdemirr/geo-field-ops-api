@@ -5,12 +5,12 @@ from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import Select, exists, select
+from sqlalchemy import ColumnElement, Select, exists, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import CurrentUser, bearer_scheme, get_current_user, hash_device_key
 from app.db.session import SessionDep
-from app.models import DeviceKey, RoleType, UserRole, Zone
+from app.models import DeviceKey, RoleType, UserRole, WorkOrder, Zone
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +89,16 @@ Reporter = Annotated[Principal | Device, Depends(get_reporter)]
 def owned_site_ids(uid: str) -> Select[tuple[str]]:
     """An operator's sites: those where they own a zone."""
     return select(Zone.external_site_id).where(Zone.owner_uid == uid)
+
+
+def work_order_scope(principal: Principal) -> ColumnElement[bool]:
+    """Work orders a principal sees in lists and stats: admins all, operators their sites',
+    technicians those assigned to them."""
+    if principal.role == RoleType.OPERATOR:
+        return WorkOrder.external_site_id.in_(owned_site_ids(principal.uid))
+    if principal.role == RoleType.TECHNICIAN:
+        return WorkOrder.assigned_tech_uid == principal.uid
+    return true()
 
 
 async def ensure_site_access(session: AsyncSession, principal: Principal, external_site_id: str) -> None:

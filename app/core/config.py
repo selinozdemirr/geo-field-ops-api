@@ -1,5 +1,6 @@
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,6 +12,8 @@ class Settings(BaseSettings):
     FIREBASE_CREDENTIALS_PATH: str | None = None
     # Comma-separated list of allowed origins, e.g. "https://ops.example.com,http://localhost:3000"
     CORS_ORIGINS: str = "*"
+    # Ingest requests allowed per reporter (device key or user) per minute, per process.
+    INGEST_RATE_LIMIT_PER_MINUTE: int = Field(default=60, ge=1)
 
     @property
     def is_production(self) -> bool:

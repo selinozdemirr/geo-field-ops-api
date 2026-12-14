@@ -37,7 +37,9 @@ ALLOWED_TRANSITIONS: dict[WorkOrderStatus, frozenset[WorkOrderStatus]] = {
 
 # Transitions each role may perform, within ALLOWED_TRANSITIONS.
 ROLE_TRANSITIONS: dict[RoleType, frozenset[tuple[WorkOrderStatus, WorkOrderStatus]]] = {
-    RoleType.ADMIN: frozenset((current, target) for current, targets in ALLOWED_TRANSITIONS.items() for target in targets),
+    RoleType.ADMIN: frozenset(
+        (current, target) for current, targets in ALLOWED_TRANSITIONS.items() for target in targets
+    ),
     RoleType.OPERATOR: frozenset({(WorkOrderStatus.RESOLVED, WorkOrderStatus.VERIFIED)}),
     RoleType.TECHNICIAN: frozenset(
         {
@@ -46,6 +48,12 @@ ROLE_TRANSITIONS: dict[RoleType, frozenset[tuple[WorkOrderStatus, WorkOrderStatu
         }
     ),
 }
+
+# Below this battery voltage a reading opens a LOW_BATTERY work order, whatever its event_type says.
+LOW_BATTERY_VOLTS = 3.3
+
+# Open work orders whose SLA deadline is this close (or CRITICAL, or breached) count as "at risk".
+SLA_AT_RISK_WINDOW = timedelta(hours=4)
 
 # Severity of a work order opened automatically from telemetry.
 INGEST_SEVERITY: dict[IncidentType, Severity] = {
@@ -80,6 +88,15 @@ def incident_from_event(event_type: str) -> IncidentType | None:
     except ValueError:
         return None
     return incident_type if incident_type in INGEST_SEVERITY else None
+
+
+def detect_incident(event_type: str, battery_volts: float | None) -> IncidentType | None:
+    """The incident a reading reports: the one its event_type names, else LOW_BATTERY when the
+    measured voltage is below LOW_BATTERY_VOLTS, else None."""
+    incident_type = incident_from_event(event_type)
+    if incident_type is None and battery_volts is not None and battery_volts < LOW_BATTERY_VOLTS:
+        return IncidentType.LOW_BATTERY
+    return incident_type
 
 
 def ingest_severity(incident_type: IncidentType, valve_open: bool | None) -> Severity:

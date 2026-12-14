@@ -2,7 +2,7 @@
 
 Sahadaki arıza, bakım ve iş emirlerini coğrafi olarak yöneten bir backend servisi. Saha cihazlarından gelen telemetriyi iş emirlerine dönüştürür, bu iş emirlerini doğru bölgeye ve doğru ekibe yönlendirir ve SLA süreleriyle takip eder.
 
-**Teknolojiler:** FastAPI · async SQLAlchemy 2 · PostgreSQL + PostGIS · Alembic · Firebase Authentication · pytest · Docker · GitHub Actions
+**Teknolojiler:** FastAPI · async SQLAlchemy 2 · PostgreSQL + PostGIS · Alembic · Firebase Authentication · pytest · Ruff · Docker · GitHub Actions
 
 ---
 
@@ -38,7 +38,7 @@ flowchart LR
     subgraph API["FastAPI (/api/v1)"]
         AUTH["security.py<br/>token → UID"] --> RBAC["deps.py<br/>UID → rol + saha erişimi"]
         DEV["deps.py<br/>anahtar hash'i → saha + cihaz"]
-        RBAC --> R["Router'lar<br/>zones · work-orders · incidents · logs · devices · users"]
+        RBAC --> R["Router'lar<br/>zones · work-orders · incidents · logs · devices · users · stats"]
         DEV --> R
         R --> TRI["triage.py<br/>önem · öncelik · SLA · durum geçişleri"]
         R --> SVC["services/work_orders.py<br/>bölge çözümleme · tekrarlara karşı güvenli açma · geçmiş"]
@@ -154,6 +154,13 @@ Telemetriden otomatik açılan iş emirlerinde önem derecesi ölçümden türet
 | PIPE_BURST | vana kapalı veya bilinmiyor | HIGH |
 | VALVE_STUCK | – | HIGH |
 | LOW_BATTERY, SENSOR_DRIFT | – | MEDIUM |
+| Herhangi bir ölçüm (ör. `"reading"`) | `battery_volts < 3.3` | LOW_BATTERY, MEDIUM |
+
+**Eşik değerle arıza tespiti:** Cihaz `event_type` alanında arıza bildirmese bile, ölçülen pil gerilimi 3,3 V'un altındaysa sunucu kendisi bir LOW_BATTERY iş emri açar.
+- Bu iş emri de aynı tekrar önleme kuralına tabidir: aynı cihaz için açık bir LOW_BATTERY iş emri varsa yenisi açılmaz, mevcut olan `created: false` ile döner.
+- Bölge, diğer arızalarda olduğu gibi `ST_Covers` ile otomatik eşleştirilir.
+- Ölçüm aynı anda başka bir arıza da bildiriyorsa (örneğin `PIPE_BURST`), iş emri bildirilen arıza için açılır. Düşük pil, cihazın arıza bildirmeyen bir sonraki ölçümünde yakalanır.
+- Eşik 3,3 V'un kendisini kapsamaz: tam 3,3 V'luk bir ölçüm yalnızca loglanır.
 
 ### İş emri yaşam döngüsü
 
@@ -184,6 +191,7 @@ Bir operatörün **sahaları**, `owner_uid` değeri kendisi olan bir bölgesinin
 | Telemetri ve arıza bildirimi | Kendi sahaları | – | Tümü |
 | Cihaz anahtarı üretme / iptal | Kendi sahaları | – | Tümü |
 | İş emri geçmişi | Görebildiği iş emirleri | Görebildiği iş emirleri | Tümü |
+| SLA ve operasyon istatistikleri (`/stats`) | Kendi sahaları | Kendisine atananlar | Tümü |
 | Kullanıcı rolleri | – | – | ✓ (kendi admin rolünü kaldıramaz) |
 
 - Kimliği doğrulanmış ama rolü olmayan kullanıcılar `403` alır.
@@ -219,6 +227,16 @@ Saha cihazları kullanıcı hesabı yerine kendilerine verilen bir API anahtarı
 - **İz:** Cihazın açtığı iş emirlerinde `reported_by_uid` değeri `device:<önek>` olur; hangi anahtarla açıldığı görülür.
 - Operatör ve admin, elle bildirim ve test için kullanıcı kimliğiyle de ingest yapabilir. Teknisyen ingest yapamaz.
 
+### Ingest hız sınırı
+
+`POST /api/v1/incidents/ingest`, her bildirim kaynağı için dakikada en fazla **60 istek** kabul eder. Ayar `INGEST_RATE_LIMIT_PER_MINUTE` ile değiştirilebilir.
+- **Kaynak:** Cihaz anahtarıyla gelen istekler anahtar başına (`device:<önek>`), kullanıcı istekleri UID başına sayılır. Bir cihazın aşırı istek göndermesi diğer cihazları etkilemez.
+- **Aşım:** Sınırı aşan istek `429 Too Many Requests` alır. `Retry-After` header'ı kaç saniye sonra yeniden denenebileceğini söyler. Reddedilen istek hiçbir şey yazmaz ve sayaca eklenmez.
+- **Yöntem:** Kayan pencere kullanılır: son 60 saniyedeki istekler sayılır, dakika başında sıfırlanan bir sayaç kullanılmaz.
+- **Sınırlar:**
+  - Sayaç kimlik doğrulamadan sonra çalışır; geçersiz anahtarla gelen istekler `401` alır ve sayılmaz.
+  - Sayaç sunucu sürecinin belleğindedir. Birden fazla worker ya da replika çalışırsa her biri ayrı sayar, yani gerçek sınır sayılarıyla çarpılır. Bu durumda sayaç, tüm süreçlerin paylaştığı bir depoya taşınmalıdır.
+
 ### Değişiklik geçmişi
 
 Her iş emri değişikliği, aynı transaction içinde `work_order_events` tablosuna yazılır. Değişiklik reddedilirse (`403`, `409`) olay da yazılmaz.
@@ -239,9 +257,38 @@ Her kayıtta işlemi yapan `actor_uid` (kullanıcı UID'si ya da `device:<önek>
 - Filtre olarak kullanılabilir: `GET /api/v1/work-orders?sla_breached=true`.
 - Kontrol paneli bu alanı kullanır: ihlaldeki işlerin kartı kırmızı ve "SLA İHLALİ" etiketli görünür, haritadaki noktası kırmızı çerçeve alır, üst çubuktaki Kritik SLA sayacının yanında ihlal sayısı gösterilir.
 
+### SLA ve operasyon istatistikleri
+
+`GET /api/v1/stats`, kullanıcının yetkili olduğu iş emirleri üzerinden sayaçları tek bir SQL sorgusuyla (`COUNT(*) FILTER (…)`) hesaplar. Kapsam `GET /work-orders` ile aynıdır: admin tüm sahalar, operatör kendi sahaları, teknisyen kendisine atanan işler.
+
+| Alan | Anlamı |
+|---|---|
+| `open` | OPEN, ASSIGNED veya IN_PROGRESS durumundaki iş emirleri |
+| `sla_at_risk` | Açık olup CRITICAL olan, SLA'sı aşılmış ya da SLA'sına 4 saatten az kalmış iş emirleri |
+| `sla_breached` | Açık olup SLA süresi dolmuş iş emirleri (`is_sla_breached`) |
+| `resolved` | RESOLVED veya VERIFIED durumundaki iş emirleri |
+| `resolved_on_time` | `resolved_at ≤ sla_deadline` olan çözülmüş iş emirleri |
+| `sla_compliance_pct` | `resolved_on_time / (resolved + sla_breached) × 100`; ölçülecek iş yoksa `null` |
+
+- **Uyum yüzdesi:** Hâlâ açık olan ihlaller de uyumu düşürür. Böylece SLA'sı aşılmış bir işi kapatmamak oranı iyileştirmez.
+- **Kontrol paneli:** Üst çubuktaki dört sayaç (Açık Arıza, Kritik SLA ve ihlal rozeti, Çözülen, SLA Uyumu) bu endpoint'ten beslenir. Böylece sayaçlar yalnızca ekrana yüklenen sayfayı değil, kullanıcının bütün iş emirlerini kapsar.
+
 ### Sağlık kontrolü
 
 `GET /health` veritabanına `SELECT 1` gönderir. Yanıt gelirse `200 {"status": "ok", "database": "ok"}`, veritabanı erişilemezse ya da 3 saniye içinde yanıt vermezse `503 {"status": "unavailable", "database": "unreachable"}` döner. Böylece yük dengeleyici veya orkestratör, veritabanına ulaşamayan örneğe trafik göndermez.
+
+### Yapısal loglama
+
+Uygulamanın logları (`app.*`) stdout'a satır başına bir JSON nesnesi olarak yazılır. Bir middleware her istek için bir satır üretir:
+
+```json
+{"ts": "2026-12-14T11:41:55.096+00:00", "level": "INFO", "logger": "app.request", "message": "request", "request_id": "demo-check-1", "method": "GET", "path": "/health", "status": 200, "duration_ms": 4.2}
+```
+
+- **İstek kimliği:** İstekte geçerli bir `X-Request-ID` header'ı varsa (en fazla 64 karakter; harf, rakam, `.`, `_`, `-`) kullanılır; yoksa yeni bir kimlik üretilir. Kimlik yanıtın `X-Request-ID` header'ında döner. İstek sırasında yazılan diğer loglar, örneğin `/health`'in veritabanı hatası, aynı `request_id`'yi taşır.
+- **Seviye:** `5xx` yanıtlar `ERROR`, diğerleri `INFO` seviyesinde loglanır. Uygulama hata fırlatırsa satır `status: 500` ile yine yazılır.
+- **Gizlilik:** Yalnızca yol loglanır; sorgu parametreleri, header'lar ve gövde loglanmaz.
+- Docker imajı ve Compose, uvicorn'un metin formatındaki erişim logunu kapatır (`--no-access-log`), böylece her istek tek bir satırla görünür.
 
 ## 4. Veri modeli
 
@@ -292,7 +339,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt    # çalışma zamanı + test bağımlılıkları (yalnızca çalışma zamanı: requirements.txt)
 
 alembic upgrade head                 # PostGIS eklentisi, tablolar, indeksler
-uvicorn app.main:app --reload
+uvicorn app.main:app --reload       # her istek bir JSON log satırı yazar; uvicorn'un kendi erişim logu için: --no-access-log
 ```
 
 - Sağlık kontrolü: `curl localhost:8000/health` → `{"status":"ok","database":"ok"}` (veritabanı erişilemezse `503`)
@@ -349,9 +396,10 @@ Yerelde veritabanı ve API'yi birlikte çalıştırmak için `docker compose up 
 ### Testler
 
 ```bash
-pytest                               # 39 birim testi; veritabanı gerektirmez
+ruff check .                         # linter (kurallar pyproject.toml'da)
+pytest                               # 54 birim testi; veritabanı gerektirmez
 
-# Tüm paket (75 test), gerçek PostGIS üzerinde:
+# Tüm paket (97 test), gerçek PostGIS üzerinde:
 TEST_DATABASE_URL=postgresql+asyncpg://<kullanıcı>@localhost:5432/geo_field_ops_test pytest
 ```
 
@@ -365,14 +413,21 @@ TEST_DATABASE_URL=postgresql+asyncpg://<kullanıcı>@localhost:5432/geo_field_op
   - Değişiklik geçmişi, SLA ihlali filtresi ve `0003` migration'ının geçmiş verisini doldurması
   - Firebase kimliğinden rolün çözülmesi (doğrulama mock'lanarak)
   - Teknisyen konumu bildirme ve `ST_Distance` ile metre bazlı sıralama (mesafeler haversine hesabıyla karşılaştırılır)
-- Birim testleri Firebase token doğrulamasını (`verify_id_token` mock'lanarak: geçerli, süresi dolmuş, geçersiz, anahtar sunucusuna ulaşılamıyor) ve `/health`'in `503` senaryolarını kapsar.
+  - Düşük pil eşiğiyle iş emri açılması ve tekrarında yenisinin açılmaması
+  - Ingest hız sınırı (`429`, `Retry-After`, kaynak başına ayrı sayaç)
+  - `/stats` sayaçlarının rol kapsamı, SLA uyum yüzdesi ve liste endpoint'iyle tutarlılığı
+- Birim testleri şunları kapsar:
+  - Firebase token doğrulaması (`verify_id_token` mock'lanarak: geçerli, süresi dolmuş, geçersiz, anahtar sunucusuna ulaşılamıyor)
+  - `/health`'in `503` senaryoları
+  - Kayan pencereli hız sınırlayıcı (sahte saatle) ve pil eşiği kuralı
+  - JSON log satırları ve `X-Request-ID` davranışı
 - Her test şemayı migration'larla sıfırdan kurar (`downgrade base` → `upgrade head`). `TEST_DATABASE_URL`'ye yalnızca silinebilir bir test veritabanı verin.
 
 ### Sürekli entegrasyon (GitHub Actions)
 
 `.github/workflows/ci.yml` her push ve pull request'te iki iş çalıştırır:
 
-1. **Migration'lar ve testler:** `postgis/postgis:16-3.4` servis konteynerini başlatır, test veritabanını oluşturur, `alembic upgrade head` ve `alembic check` çalıştırır, ardından tüm `pytest` paketini entegrasyon testleriyle birlikte çalıştırır.
+1. **Lint, migration'lar ve testler:** `ruff check .` çalıştırır. Ardından `postgis/postgis:16-3.4` servis konteynerini başlatır, test veritabanını oluşturur, `alembic upgrade head` ve `alembic check` çalıştırır ve tüm `pytest` paketini entegrasyon testleriyle birlikte çalıştırır.
 2. **Docker imajı:** İmajı derler, migration'ları imajın içinden uygular, konteyneri başlatır ve `/health`'in `200` döndüğünü doğrular.
 
 ## 6. Örnek istekler
@@ -436,6 +491,25 @@ Aynı istek tekrar gönderilirse (yeniden deneme ya da cihazın sonraki sinyali)
 
 `event_type` bir arıza değilse (örneğin `"reading"`) yalnızca telemetri kaydedilir ve yanıt `{"created": false, "work_order": null}` olur. Aynı anahtarla başka bir `hardware_node_id` adına gönderilen bildirim `403` alır.
 
+Arıza bildirmeyen bir ölçümde pil gerilimi 3,3 V'un altındaysa sunucu yine iş emri açar:
+
+```bash
+curl -i -X POST localhost:8000/api/v1/incidents/ingest -H 'X-Device-Key: dk_0e1c680f_RuYy…' -H 'Content-Type: application/json' -d '{
+  "external_site_id": "SITE-1", "hardware_node_id": "N-1",
+  "latitude": 41.0, "longitude": 29.0, "event_type": "reading", "battery_volts": 3.1
+}'
+# → 201, "created": true, "incident_type": "LOW_BATTERY", "severity": "MEDIUM"
+```
+
+Aynı anahtarla bir dakika içinde 60'tan fazla istek gönderilirse:
+
+```
+HTTP/1.1 429 Too Many Requests
+retry-after: 17
+
+{"detail": "Rate limit of 60 ingest requests per minute exceeded"}
+```
+
 **Admin teknisyen atar, teknisyen işi ilerletir:**
 
 ```bash
@@ -468,6 +542,18 @@ curl localhost:8000/api/v1/work-orders/<id>/recommended-technicians -H 'X-Dev-Us
 ]
 ```
 
+**Operasyon ve SLA sayaçları (`/stats`):**
+
+```bash
+curl localhost:8000/api/v1/stats -H 'X-Dev-User-Uid: op-1'
+```
+
+```json
+{"open": 6, "sla_at_risk": 5, "sla_breached": 2, "resolved": 3, "resolved_on_time": 3, "sla_compliance_pct": 60.0}
+```
+
+Bu örnekte 3 iş süresinde çözülmüş, 2 açık iş SLA'yı aşmış: 3 / (3 + 2) = %60.
+
 **SLA'sı aşılmış açık işler ve bir iş emrinin geçmişi:**
 
 ```bash
@@ -487,13 +573,15 @@ curl localhost:8000/api/v1/work-orders/<id>/events -H 'X-Dev-User-Uid: op-1'
 
 ```
 app/
-  main.py                  FastAPI uygulaması, /health, CORS, /api/v1, kontrol paneli (/)
+  main.py                  FastAPI uygulaması, /health, CORS, istek logu middleware'i, /api/v1, kontrol paneli (/)
   web/index.html           Tek sayfalık kontrol paneli (harita + iş emri akışı)
   core/config.py           .env tabanlı ayarlar (pydantic-settings)
   core/security.py         Firebase ID token doğrulama, yerel geliştirme kimliği, cihaz anahtarı üretimi
-  core/triage.py           Önem, öncelik, SLA, durum ve rol geçiş kuralları
+  core/triage.py           Önem, öncelik, SLA, pil eşiği, durum ve rol geçiş kuralları
+  core/rate_limit.py       Bellek içi kayan pencereli hız sınırlayıcı (ingest)
+  core/logging.py          JSON log formatı, istek kimliği
   api/deps.py              Rol ve cihaz anahtarı çözümleme, saha erişim kontrolleri
-  api/v1/                  users · zones · work_orders · incidents · logs · devices
+  api/v1/                  users · zones · work_orders · incidents · logs · devices · stats
   services/work_orders.py  Bölge çözümleme, tekrarlara karşı güvenli iş emri açma, değişiklik geçmişi
   models/  schemas/        SQLAlchemy modelleri, Pydantic v2 şemaları (GeoJSON)
   db/session.py            Async engine ve session dependency
@@ -504,7 +592,8 @@ tests/                     Birim testleri; tests/integration → PostGIS gerekti
 Dockerfile                 Üretim imajı (yalnızca çalışma zamanı bağımlılıkları, root olmayan kullanıcı)
 docker-compose.yml         PostGIS (db) ve isteğe bağlı API (api) servisleri
 .github/workflows/ci.yml   PostGIS servisiyle migration + test; imaj derleme ve /health kontrolü
-requirements.txt           Çalışma zamanı bağımlılıkları; requirements-dev.txt testleri ekler
+requirements.txt           Çalışma zamanı bağımlılıkları; requirements-dev.txt test araçlarını ve ruff'ı ekler
+pyproject.toml             pytest ve ruff ayarları
 ```
 
 **Migration iş akışı:**

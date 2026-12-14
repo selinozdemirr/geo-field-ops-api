@@ -33,20 +33,22 @@ async def test_report_form_posts_valve_state_to_incident_ingest(client):
     assert "valve_open: form.valve_open.checked" in html  # always a boolean, never omitted
 
 
-async def test_critical_sla_counter_includes_new_critical_work_orders(client):
+async def test_header_counters_come_from_the_stats_endpoint(client):
     html = (await client.get("/")).text
-    # The threshold must cover the whole CRITICAL SLA window, so a just-opened CRITICAL order counts.
+    assert 'api("/stats")' in html
+    for field in ("open", "sla_at_risk", "sla_breached", "resolved", "sla_compliance_pct"):
+        assert f"stats?.{field}" in html
+    assert 'id="stat-compliance"' in html
+    # Card deadlines turn red within the same window the server uses for sla_at_risk.
     assert "const SLA_WARNING_MS = 4 * 3600 * 1000;" in html
-    assert triage.SLA_WINDOW[Severity.CRITICAL] == timedelta(hours=4)
-    assert 'order.severity === "CRITICAL" ||' in html
+    assert triage.SLA_AT_RISK_WINDOW == timedelta(hours=4) == triage.SLA_WINDOW[Severity.CRITICAL]
 
 
 async def test_sla_breach_comes_from_the_server_and_is_shown(client):
     html = (await client.get("/")).text
-    assert "order.is_sla_breached" in html  # cards, map and counter use the API's flag
+    assert "order.is_sla_breached" in html  # cards and map markers use the API's flag
     assert 'id="stat-breached"' in html
     assert "SLA İHLALİ" in html
-    assert "return order.is_sla_breached || " in html  # breached orders always count as critical SLA
 
 
 async def test_assign_list_shows_distances_from_the_recommendation_endpoint(client):

@@ -61,3 +61,20 @@ def test_ingest_severity():
     assert triage.ingest_severity(IncidentType.PIPE_BURST, valve_open=False) == Severity.HIGH
     assert triage.ingest_severity(IncidentType.PIPE_BURST, valve_open=None) == Severity.HIGH
     assert triage.ingest_severity(IncidentType.LOW_BATTERY, valve_open=True) == Severity.MEDIUM
+
+
+@pytest.mark.parametrize(
+    ("event_type", "battery_volts", "expected"),
+    [
+        ("reading", 3.29, IncidentType.LOW_BATTERY),  # threshold: an ordinary reading becomes an incident
+        ("reading", 3.3, None),  # at the threshold: not low
+        ("reading", 3.7, None),
+        ("reading", None, None),  # no voltage measured
+        ("LOW_BATTERY", 3.9, IncidentType.LOW_BATTERY),  # the device's own report still counts
+        ("PIPE_BURST", 3.0, IncidentType.PIPE_BURST),  # a reported incident takes precedence
+        ("ROUTINE_MAINTENANCE", 3.0, IncidentType.LOW_BATTERY),  # not an ingest incident, but the battery is low
+    ],
+)
+def test_detect_incident_uses_the_battery_threshold(event_type, battery_volts, expected):
+    assert triage.LOW_BATTERY_VOLTS == 3.3
+    assert triage.detect_incident(event_type, battery_volts) == expected

@@ -26,7 +26,9 @@ class UserRole(Base):
         pg_enum(RoleType, "role_type"), default=RoleType.OPERATOR, server_default=RoleType.OPERATOR.value
     )
     # Last reported position (technicians in the field); geography, so ST_Distance is in metres.
-    location: Mapped[WKBElement | None] = mapped_column(Geography(geometry_type="POINT", srid=4326, spatial_index=False))
+    location: Mapped[WKBElement | None] = mapped_column(
+        Geography(geometry_type="POINT", srid=4326, spatial_index=False)
+    )
     location_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     location_geojson: Mapped[str | None] = column_property(func.ST_AsGeoJSON(location))

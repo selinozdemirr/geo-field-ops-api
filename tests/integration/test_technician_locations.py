@@ -60,7 +60,7 @@ async def test_nearest_technicians_are_ranked_by_distance_in_metres(api, order):
     ranked = response.json()
     assert [t["firebase_uid"] for t in ranked] == ["tech-1", "tech-2"]
     assert ranked[0]["email"] == "tech-1@example.com"
-    for tech, (lon, lat) in zip(ranked, [(29.0, 41.003), (29.02, 41.0)]):
+    for tech, (lon, lat) in zip(ranked, [(29.0, 41.003), (29.02, 41.0)], strict=True):
         assert tech["distance_m"] == pytest.approx(haversine_m(29.0, 41.0, lon, lat), rel=0.01)
     assert 300 < ranked[0]["distance_m"] < 360
 

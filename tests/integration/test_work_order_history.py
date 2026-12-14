@@ -30,7 +30,10 @@ async def order(api) -> dict:
 async def events(api, work_order_id: str, uid: str = "admin-1") -> list[tuple]:
     response = await api.get(f"/api/v1/work-orders/{work_order_id}/events", headers=as_user(uid))
     assert response.status_code == 200, response.text
-    return [(e["event_type"], e["actor_uid"], e["from_status"], e["to_status"], e["assigned_tech_uid"]) for e in response.json()]
+    return [
+        (e["event_type"], e["actor_uid"], e["from_status"], e["to_status"], e["assigned_tech_uid"])
+        for e in response.json()
+    ]
 
 
 async def test_full_lifecycle_is_recorded_with_actor_and_time(api, order):
@@ -48,7 +51,8 @@ async def test_full_lifecycle_is_recorded_with_actor_and_time(api, order):
         ("STATUS_CHANGED", "tech-1", "IN_PROGRESS", "RESOLVED", None),
         ("STATUS_CHANGED", "op-1", "RESOLVED", "VERIFIED", None),
     ]
-    times = [e["created_at"] for e in (await api.get(f"/api/v1/work-orders/{wo}/events", headers=as_user("op-1"))).json()]
+    history = (await api.get(f"/api/v1/work-orders/{wo}/events", headers=as_user("op-1"))).json()
+    times = [e["created_at"] for e in history]
     assert times == sorted(times)
 
 
@@ -95,7 +99,9 @@ async def test_sla_breach_is_computed_by_the_database_and_filterable(api, db_ses
 
     async with db_sessions() as session:
         await session.execute(
-            update(WorkOrder).where(WorkOrder.id == order["id"]).values(sla_deadline=datetime.now(UTC) - timedelta(hours=1))
+            update(WorkOrder)
+            .where(WorkOrder.id == order["id"])
+            .values(sla_deadline=datetime.now(UTC) - timedelta(hours=1))
         )
         await session.commit()
 

@@ -39,7 +39,7 @@
       <span id="role-badge" class="rounded-full px-2.5 py-0.5 text-xs font-medium"></span>
     </div>
 
-    <div class="ml-auto flex items-center gap-3" title="Görünür iş emirleri üzerinden hesaplanır">
+    <div class="ml-auto flex items-center gap-3" title="Sunucuda, kullanıcının yetkili olduğu sahalar üzerinden hesaplanır (GET /api/v1/stats)">
       <div class="rounded-lg border border-slate-200 px-4 py-1.5">
         <div class="text-[11px] uppercase tracking-wide text-slate-500">Açık Arıza</div>
         <div id="stat-open" class="text-lg font-semibold tabular-nums">–</div>
@@ -55,6 +55,10 @@
       <div class="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-1.5">
         <div class="text-[11px] uppercase tracking-wide text-emerald-700">Çözülen</div>
         <div id="stat-resolved" class="text-lg font-semibold tabular-nums text-emerald-700">–</div>
+      </div>
+      <div class="rounded-lg border border-slate-200 px-4 py-1.5">
+        <div class="text-[11px] uppercase tracking-wide text-slate-500" title="Süresinde çözülen iş emirleri / (çözülenler + SLA'sı aşılmış açık iş emirleri)">SLA Uyumu</div>
+        <div id="stat-compliance" class="text-lg font-semibold tabular-nums">–</div>
       </div>
     </div>
   </header>
@@ -167,7 +171,7 @@
 // ---- Constants --------------------------------------------------------------
 const API = "/api/v1";
 const OPEN_STATUSES = new Set(["OPEN", "ASSIGNED", "IN_PROGRESS"]);
-// Matches the CRITICAL SLA window in app/core/triage.py, so new critical work orders count at once.
+// Same as triage.SLA_AT_RISK_WINDOW (the server's sla_at_risk counter): deadlines closer than this turn red on cards.
 const SLA_WARNING_MS = 4 * 3600 * 1000;
 const REPORTING_ROLES = new Set(["operator", "admin"]);
 const DEFAULT_VIEW = { center: [37.07, 37.38], zoom: 13 };  // Gaziantep demo sites
@@ -203,6 +207,7 @@ const state = {
   orders: [],
   technicians: [],
   recommendations: {},  // work order id -> technicians nearest first (admins only)
+  stats: null,          // GET /stats: counters for the user's sites, computed by the server
   selectedId: null,
   fitted: false,
   searchArea: null,
@@ -254,12 +259,6 @@ function slaInfo(order) {
   if (order.is_sla_breached) return { text: `SLA ${duration(remaining)} aşıldı`, tone: "text-red-700 font-semibold" };
   if (remaining < SLA_WARNING_MS) return { text: `SLA: ${duration(remaining)} kaldı`, tone: "text-red-600 font-medium" };
   return { text: `SLA: ${duration(remaining)} kaldı`, tone: "text-slate-500" };
-}
-
-// "Kritik SLA" counter: open work orders past their SLA (server flag), CRITICAL, or with less than 4 hours left.
-function isSlaCritical(order) {
-  if (!OPEN_STATUSES.has(order.status)) return false;
-  return order.is_sla_breached || order.severity === "CRITICAL" || new Date(order.sla_deadline) - Date.now() < SLA_WARNING_MS;
 }
 
 const zoneName = (zoneId) => (state.zones.find((z) => z.id === zoneId) || {}).name;
@@ -441,14 +440,18 @@ function renderList() {
     : `<div class="px-2 py-10 text-center text-sm text-slate-400">Gösterilecek iş emri yok.</div>`;
 }
 
+// Header counters come from GET /stats, so they cover every work order of the user's sites, not only the loaded page.
 function renderStats() {
-  const orders = state.orders;
-  $("stat-open").textContent = state.role ? orders.filter((o) => OPEN_STATUSES.has(o.status)).length : "–";
-  $("stat-sla").textContent = state.role ? orders.filter(isSlaCritical).length : "–";
-  const breached = state.role ? orders.filter((o) => o.is_sla_breached).length : 0;
+  const stats = state.role ? state.stats : null;
+  const show = (value) => (stats ? value : "–");
+  $("stat-open").textContent = show(stats?.open);
+  $("stat-sla").textContent = show(stats?.sla_at_risk);
+  const breached = stats?.sla_breached ?? 0;
   $("stat-breached").textContent = `${breached} ihlal`;
   $("stat-breached").classList.toggle("hidden", breached === 0);
-  $("stat-resolved").textContent = state.role ? orders.filter((o) => !OPEN_STATUSES.has(o.status)).length : "–";
+  $("stat-resolved").textContent = show(stats?.resolved);
+  const pct = stats?.sla_compliance_pct;
+  $("stat-compliance").textContent = pct == null ? "–" : `%${pct.toLocaleString("tr-TR", { maximumFractionDigits: 1 })}`;
 }
 
 function renderRole() {
@@ -517,6 +520,7 @@ async function loadAll() {
   } catch (error) {
     state.role = null;
     state.zones = state.orders = state.technicians = [];
+    state.stats = null;
     showNotice(error.status === 403
       ? `<b>${esc(state.uid)}</b> için tanımlı bir rol yok. İlk admin'i terminalden ekleyin:<br>
          <code class="mt-1 block rounded bg-white/70 px-2 py-1">psql -d geo_field_ops -c "INSERT INTO user_roles (firebase_uid, role) VALUES ('admin-1', 'admin');"</code>
@@ -527,13 +531,15 @@ async function loadAll() {
   }
   showNotice("");
   try {
-    const [zones, technicians] = await Promise.all([
+    const [zones, technicians, stats] = await Promise.all([
       state.role === "technician" ? [] : api("/zones", { params: { limit: 500 } }),
       state.role === "admin" ? api("/users", { params: { role: "technician", limit: 500 } }) : [],
+      api("/stats"),
       loadOrders(),
     ]);
     state.zones = zones;
     state.technicians = technicians;
+    state.stats = stats;
     await loadRecommendations();
   } catch (error) {
     toast(`Veriler yüklenemedi: ${error.message}`, "error");

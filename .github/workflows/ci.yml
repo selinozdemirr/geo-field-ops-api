@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   test:
-    name: Migrations and tests (PostGIS)
+    name: Lint, migrations and tests (PostGIS)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -38,6 +38,8 @@ jobs:
           cache-dependency-path: requirements*.txt
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
+      - name: Lint
+        run: ruff check .
       - name: Create the test database
         run: psql "postgresql://geo:geo@localhost:5432/geo_field_ops" -c "CREATE DATABASE geo_field_ops_test"
       - name: Apply migrations

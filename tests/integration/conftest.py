@@ -16,6 +16,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.api.v1.incidents import ingest_limiter
 from app.db.session import get_session
 from app.main import app
 from app.models import RoleType, UserRole
@@ -58,7 +59,9 @@ async def api():
     engine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with sessions() as session:
-        session.add_all(UserRole(firebase_uid=uid, email=f"{uid}@example.com", role=role) for uid, role in USERS.items())
+        session.add_all(
+            UserRole(firebase_uid=uid, email=f"{uid}@example.com", role=role) for uid, role in USERS.items()
+        )
         await session.commit()
 
     async def override_session():
@@ -66,6 +69,7 @@ async def api():
             yield session
 
     app.dependency_overrides[get_session] = override_session
+    ingest_limiter.reset()  # in-memory: requests of earlier tests must not count against this one
     app.state.test_sessions = sessions
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -85,7 +89,12 @@ def db_sessions(api):
 async def create_zone(api: AsyncClient, uid: str, site: str, square: list, **extra) -> dict:
     response = await api.post(
         "/api/v1/zones",
-        json={"external_site_id": site, "name": f"{site} block", "geometry": {"type": "Polygon", "coordinates": [square]}, **extra},
+        json={
+            "external_site_id": site,
+            "name": f"{site} block",
+            "geometry": {"type": "Polygon", "coordinates": [square]},
+            **extra,
+        },
         headers=as_user(uid),
     )
     assert response.status_code == 201, response.text

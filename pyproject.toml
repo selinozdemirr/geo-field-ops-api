@@ -5,3 +5,11 @@ requires-python = ">=3.11"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, import order, pyupgrade, bugbear, simplify, async pitfalls, ruff's own rules.
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "ASYNC", "RUF"]

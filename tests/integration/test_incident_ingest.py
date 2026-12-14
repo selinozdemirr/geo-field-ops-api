@@ -114,3 +114,49 @@ async def test_manual_duplicate_open_work_order_conflicts(api, zone):
     assert (await api.post("/api/v1/work-orders", json=body, headers=as_user("op-1"))).status_code == 201
     assert (await api.post("/api/v1/work-orders", json=body, headers=as_user("op-1"))).status_code == 409
     assert (await ingest(api, event_type="VALVE_STUCK")).json()["created"] is False
+
+
+async def test_low_battery_reading_opens_a_low_battery_work_order_once(api, zone):
+    first = await ingest(api, event_type="reading", battery_volts=3.1, valve_open=False)
+    assert first.status_code == 201
+    work_order = first.json()["work_order"]
+    assert (work_order["incident_type"], work_order["severity"]) == ("LOW_BATTERY", "MEDIUM")
+    assert work_order["zone_id"] == zone["id"]  # same ST_Covers zone resolution as reported incidents
+
+    again = await ingest(api, event_type="reading", battery_volts=3.0, valve_open=False)
+    assert again.status_code == 200
+    assert again.json()["created"] is False
+    assert again.json()["work_order"]["id"] == work_order["id"]
+    assert await log_count(api) == 2  # every reading is still logged
+
+
+async def test_battery_at_the_threshold_is_only_logged(api, zone):
+    response = await ingest(api, event_type="reading", battery_volts=3.3)
+    assert (response.status_code, response.json()["work_order"]) == (200, None)
+
+
+async def test_reported_incident_takes_precedence_over_low_battery(api, zone):
+    response = await ingest(api, event_type="PIPE_BURST", battery_volts=3.0)
+    assert response.json()["work_order"]["incident_type"] == "PIPE_BURST"
+    low = await api.get(
+        "/api/v1/work-orders", params={"incident_type": "LOW_BATTERY"}, headers=as_user("op-1")
+    )
+    assert low.json() == []
+
+
+async def test_ingest_is_rate_limited_per_reporter(api, zone, monkeypatch):
+    from app.api.v1 import incidents
+    from app.core.rate_limit import RateLimiter
+
+    monkeypatch.setattr(incidents, "ingest_limiter", RateLimiter(3, window_s=60))
+    statuses = [(await ingest(api, event_type="reading")).status_code for _ in range(3)]
+    assert statuses == [200, 200, 200]
+
+    limited = await ingest(api, event_type="reading")
+    assert limited.status_code == 429
+    assert 1 <= int(limited.headers["Retry-After"]) <= 60
+    assert "3 ingest requests per minute" in limited.json()["detail"]
+    assert await log_count(api) == 3  # a rejected request writes nothing
+
+    # Another reporter has its own budget.
+    assert (await ingest(api, uid="admin-1", event_type="reading")).status_code == 200
